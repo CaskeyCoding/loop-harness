@@ -25,13 +25,14 @@ working the item.
 
 2. **Freshness check.** If the item's `pr` is empty, search the default
    branch of its repo for the id before touching anything:
-   `git log origin/<default> --oneline --grep=B-NNN`. If the work already
-   merged, set the item `done` with a note saying where, report it, and go
-   back to step 1 once. Do not spend the iteration re-deriving whether
-   shipped work shipped.
+   `git log origin/<default> --oneline --grep=B-NNN`. If the repo has no
+   `origin` remote, use `git log <default> --oneline --grep=B-NNN` instead.
+   If the work already merged, set the item `done` with a note saying where,
+   report it, and go back to step 1 once. Do not spend the iteration
+   re-deriving whether shipped work shipped.
 
 3. **Claim.** Set the item `status: in_progress` (`doing` is the accepted
-   short name). Create a branch `<branch_prefix>/B-NNN` off the repo's
+   short name). Create a branch `<branch-prefix>/B-NNN` off the repo's
    default branch. From here on, edit only inside that repo plus this one
    item's block in `BACKLOG.md`.
 
@@ -77,6 +78,9 @@ have answered, go and read the repository instead.
 ## Rules
 
 - One item per invocation.
+- Use a single writer for BACKLOG.md at a time; this skill does not provide a
+  cross-process queue lock. Do not edit BACKLOG.md concurrently while claiming
+  or closing an item.
 - Never edit an item you are not holding; appending draft children is the
   one exception.
 - The acceptance line is the contract; "looks done" is not a status.
