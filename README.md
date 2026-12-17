@@ -27,6 +27,13 @@ The loop is reliable because of three design choices, all in `SCHEMA.md`:
    whose work already merged is closed, not worked again. The loop does
    exactly what the file says, so the file has to be true (schema 1.1.x).
 
+## Versions
+
+The current repository release is 1.2.0. The current BACKLOG schema version is
+1.1.1. Release 1.2.0 adds `drain/SKILL.md`; it does not change item fields or
+the loop protocol. Generated files therefore continue to pin schema 1.1.1.
+Read `CHANGELOG.md` for repository history and `SCHEMA.md` for the schema.
+
 ## Start small
 
 If you have never run a queue, start with the five-item version in
@@ -41,6 +48,22 @@ fitted file. In this versioned queue, an investigation's backlog changes go
 through a PR; merging it closes the parent, while its children remain `draft`
 until a human promotes them. The platform this loop helps build is public at
 [caskeycoding.com/lab](https://caskeycoding.com/lab).
+
+## Safe first run
+
+Use a disposable repository with no production remote. Start with Lesson 6's
+five-item teaching queue, inspect the generated project profile, and set
+`merge: human-only`. Install the `backlog` and `drain` skills as below, run
+`/backlog`, review the queue, then invoke `/drain` once while watching it.
+Review the resulting local commit or PR before a human merges and marks the
+item done. Do not start `/loop` for this first run; unattended operation needs
+the independently configured gates in Lesson 7. Freshness checks use the local
+default branch when the repository has no `origin` remote.
+
+One queue has one writer at a time. The package provides no shared task lock.
+Do not edit the queue while `drain` is claiming or closing an item. Items with
+`human_gate: true` are never started. Fresh clones are not a credential or
+filesystem sandbox.
 
 ## Quickstart
 
@@ -82,14 +105,22 @@ This is the run discipline that makes it safe to leave running:
 - **Newly-discovered work becomes new items**, not silent scope creep on the
   current one.
 
-## Proof
+## Proof and limits
 
-First run: the CaskeyCoding workspace, 17 dependency-ordered items across 5
-repos (a Python agent-orchestration platform and a multi-repo web product),
-**19 PRs opened, verified, and merged** across self-paced iterations, stopping
-cleanly at the work that needed a human: one item it refused to spec (a
-dependency that lived only on another machine) and four human-gated decisions.
-That backlog seeded `SCHEMA.md` v1.0.0.
+### Historical narrative, not a current benchmark
+
+The 17-item, 19-PR, five-repository account describes the June 2026 run that
+seeded schema 1.0.0; no public PR index reproduces it here. Read the dated
+public account in [Autonomy is mostly knowing when to stop](https://caskeycoding.com/blog/autonomy-is-mostly-knowing-when-to-stop).
+The 1.2.0 changelog separately records a four-repository scratch test of
+`drain`; it is not evidence for another repository's gates.
+
+The public package contains the schema, generator, and one-item skill. The
+scheduled internal runner, notification integrations, and owner queue in
+Lessons 7 and 8 are a separate implementation, not files in this package.
+Their local stand-ins for `claude`, `gh`, and `curl` did not verify GitHub or
+ntfy, and the cron path was untested. Those results are not claimed for this
+public package.
 
 ## Layout
 

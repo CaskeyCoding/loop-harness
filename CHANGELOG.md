@@ -1,7 +1,9 @@
 # Changelog
 
-Schema versions follow semver. Generated `BACKLOG.md` files pin the version they
-were written against, so loops know which rules apply.
+Repository releases and schema versions are related but distinct. Repository
+release 1.2.0 adds the `drain` skill; the schema remains 1.1.1. Generated
+`BACKLOG.md` files pin the schema version, not the repository release.
+Schema changes follow semver.
 
 ## 1.2.0, 2026-10-10
 

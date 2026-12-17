@@ -82,14 +82,14 @@ without a human writing every item by hand.
 ## Loop protocol
 
 > Copy this section verbatim into the head of every generated `BACKLOG.md`,
-> with `(schema 1.1.0)` after the heading.
+> with `(schema 1.1.1)` after the heading.
 
 Each iteration:
 
 1. Re-read this file and reconcile merged PRs as in step 4. Pick the **lowest-numbered item with `status: ready` whose `depends_on` are all `done` and whose `human_gate` is not `true`**.
    If none qualifies, stop as in step 6.
    Before starting it, if its `pr` is empty, search the default branch history for its id
-   (`git log origin/<default> --oneline --grep=B-NNN`). If the work already merged, set the item
+   (`git log origin/<default> --oneline --grep=B-NNN`; if the repo has no `origin` remote, use `git log <default> --oneline --grep=B-NNN`). If the work already merged, set the item
    `done` with a note and pick again. The file is the program; a stale file makes the loop
    redo finished work faithfully.
 2. Set it `status: in_progress`, do the work in the item's repo on a branch named `<branch-prefix>/B-NNN` (see project profile), with the project's checks green.
@@ -100,6 +100,7 @@ Each iteration:
 
 **Rules:**
 - One item per iteration; never batch.
+- A BACKLOG.md has a single writer at a time; this contract does not provide a cross-process queue lock.
 - Don't edit items you aren't working, except status and notes updates for confirmed merged work in steps 1 and 4.
 - Respect each repo's `CLAUDE.md` and any hard rules named in the project profile.
 - Verify before merging: run the project's checks yourself; a known pre-existing failure listed in the profile is ignorable, anything else is not.

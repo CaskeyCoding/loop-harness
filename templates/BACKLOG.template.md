@@ -10,7 +10,7 @@ Each iteration:
 1. Re-read this file and reconcile merged PRs as in step 4. Pick the **lowest-numbered item with `status: ready` whose `depends_on` are all `done` and whose `human_gate` is not `true`**.
    If none qualifies, stop as in step 6.
    Before starting it, if its `pr` is empty, search the default branch history for its id
-   (`git log origin/<default> --oneline --grep=B-NNN`). If the work already merged, set the item
+   (`git log origin/<default> --oneline --grep=B-NNN`; if the repo has no `origin` remote, use `git log <default> --oneline --grep=B-NNN`). If the work already merged, set the item
    `done` with a note and pick again. The file is the program; a stale file makes the loop
    redo finished work faithfully.
 2. Set it `status: in_progress`, do the work in the item's repo on a branch named `<branch-prefix>/B-NNN` (see project profile), with the project's checks green.
