@@ -47,7 +47,9 @@ working the item.
 5. **Verify.** Run the acceptance check and the project's checks yourself.
    Quote the exact command and its exit status in the closing message. A
    known failure listed in the project profile is ignorable; anything else
-   is not done.
+   is not done. Before opening a PR, run `python scripts/verdict_axioms.py`
+   (when available) and inspect any newly introduced escape hatches or net
+   test-assertion drops.
 
 6. **Hand off.** Commit the changed files by path. Push if the repo has a
    remote; open a PR referencing `B-NNN` if you can. Set the item
@@ -75,6 +77,14 @@ with the question in `notes`, and stop. Never guess, and never narrow or
 widen the item to avoid asking. If the question is one the repository could
 have answered, go and read the repository instead.
 
+## Token budget
+
+- Read only the files needed for the claimed item (its spec, standing files,
+  and the touched modules). Avoid scanning unrelated directories.
+- Run targeted checks while iterating and the full required check once before
+  hand-off; report concise commands and exit codes instead of pasting raw logs.
+- Keep the four-part closing message short and concrete.
+
 ## Rules
 
 - One item per invocation.
@@ -84,5 +94,8 @@ have answered, go and read the repository instead.
 - Never edit an item you are not holding; appending draft children is the
   one exception.
 - The acceptance line is the contract; "looks done" is not a status.
+- Never pass a gate by weakening a test/contract, adding skip/ignore markers,
+  or adding allowlist entries without explicit approval; inspect
+  `verdict_axioms` output before PR.
 - Respect every repo's standing file and the project profile's hard rules.
 - A finished item is `done` only when its change is merged.

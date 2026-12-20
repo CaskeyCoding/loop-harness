@@ -126,11 +126,27 @@ public package.
 
 ```
 loop-harness/
+  AGENTS.md                  # single-source file/task router and hard rules
+  CLAUDE.md                  # @AGENTS.md single-source pointer
   SCHEMA.md                  # the versioned contract (item fields + protocol + project profile)
   SKILL.md                   # the `backlog` skill: survey, then generate BACKLOG.md
   drain/SKILL.md             # the `drain` skill: work one item, set its status, stop
+  scripts/verdict_axioms.py  # stdlib-only diff audit for escape hatches and assertion drops
+  tests/test_verdict_axioms.py
   templates/BACKLOG.template.md
   CHANGELOG.md               # schema semver history
+```
+
+## Pre-PR escape-hatch audit
+
+`scripts/verdict_axioms.py` inspects a git diff for newly added skip/ignore
+markers, vacuous assertions, allowlist additions, guard bypass flags, and net
+test-assertion drops (stdlib-only, advisory by default, `--strict` to exit 1):
+
+```text
+python scripts/verdict_axioms.py                # advisory summary against origin/master or origin/main
+python scripts/verdict_axioms.py --strict       # fail on unannotated escape hatches or net assertion drops
+python -m unittest discover -s tests            # run unit tests
 ```
 
 ## Install the skills

@@ -38,3 +38,5 @@ existing items or flip their status; the loop owns status transitions.
 - **The acceptance criteria are the contract.** Write them concrete and checkable, not "make it good".
 - **Don't oversell.** If work can't be specced without information you don't have, mark it `blocked` with what's missing rather than inventing scope.
 - **Scale to the ask.** A small repo gets a short backlog; don't manufacture phases.
+- **Respect token budget.** Prefer targeted reads, file-extension routers (`AGENTS.md`), and concise summaries over dumping entire directories or raw logs into context.
+- **Never weaken contracts to get a pass.** Generated hard rules should remind loops not to weaken tests/contracts, add skip/ignore markers, or add allowlist entries without explicit approval, and to inspect `verdict_axioms` output before PR.

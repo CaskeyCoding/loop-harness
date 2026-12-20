@@ -1,0 +1,32 @@
+# AGENTS.md
+
+Single-source routing table for agents working in `loop-harness`. Read only the
+file(s) mapped to your task.
+
+## File & task router
+
+| Extension / path | Task | Read first |
+|---|---|---|
+| `SCHEMA.md`, `templates/BACKLOG.template.md` | Edit item schema, loop protocol, or backlog template | `SCHEMA.md`, `CHANGELOG.md` |
+| `SKILL.md` | Edit the `backlog` init/rescan skill | `SKILL.md`, `SCHEMA.md` |
+| `drain/SKILL.md` | Edit the one-item `drain` skill | `drain/SKILL.md`, `SCHEMA.md` |
+| `scripts/*.py` | Edit stdlib-only repo utilities (e.g. `verdict_axioms.py`) | `scripts/verdict_axioms.py` |
+| `tests/test_*.py` | Add or run unit tests (`python -m pytest -q tests` or `python -m unittest discover -s tests`) | `tests/test_verdict_axioms.py` |
+| `README.md`, `CHANGELOG.md` | Update docs or release notes | `README.md`, `CHANGELOG.md` |
+
+## Hard rules
+
+- **Anti-shortcut contract:** Never pass a gate by weakening a test/contract,
+  adding skip/ignore markers, or adding allowlist entries without explicit
+  approval; inspect `verdict_axioms` output before PR.
+- **No external runtime dependencies:** Scripts under `scripts/` must remain
+  Python standard library only.
+- **House style:** No em dashes anywhere in the repository. Keep public docs
+  free of private repository names, secrets, or local machine paths.
+
+## Token budget
+
+- Load only the files listed in the router for the task in front of you.
+- Prefer targeted reads and diff-scoped checks (`python scripts/verdict_axioms.py`)
+  over dumping entire trees or raw command logs into context.
+- Keep commits, PR descriptions, and closing messages concise and evidence-backed.
