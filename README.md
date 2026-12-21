@@ -132,7 +132,9 @@ loop-harness/
   SKILL.md                   # the `backlog` skill: survey, then generate BACKLOG.md
   drain/SKILL.md             # the `drain` skill: work one item, set its status, stop
   scripts/verdict_axioms.py  # stdlib-only diff audit for escape hatches and assertion drops
+  scripts/hypercheck.py      # stdlib-only relational hyperproperty and mutant-adequacy engine
   tests/test_verdict_axioms.py
+  tests/test_hypercheck.py
   templates/BACKLOG.template.md
   CHANGELOG.md               # schema semver history
 ```
@@ -146,6 +148,7 @@ test-assertion drops (stdlib-only, advisory by default, `--strict` to exit 1):
 ```text
 python scripts/verdict_axioms.py                # advisory summary against origin/master or origin/main
 python scripts/verdict_axioms.py --strict       # fail on unannotated escape hatches or net assertion drops
+python scripts/hypercheck.py --benchmark        # run the 12-kernel relational hyperproperty benchmark
 python -m unittest discover -s tests            # run unit tests
 ```
 
