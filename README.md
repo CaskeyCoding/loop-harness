@@ -158,6 +158,18 @@ python scripts/causal_bisect.py --benchmark     # run the 120-DAG counterfactual
 python -m unittest discover -s tests            # run unit tests
 ```
 
+## Interactive workbenches
+
+Three live browser companions on [caskeycoding.com/lab](https://caskeycoding.com/lab)
+explore the failure modes behind these scripts with no local setup:
+
+- [Point Pins vs. Hyperproperties](https://caskeycoding.com/lab/hyperproperties):
+  relational contracts, monotonicity cliffs, and mutant kill rate (`scripts/hypercheck.py`)
+- [Symptom vs. Actual Cause](https://caskeycoding.com/lab/causal-bisect):
+  counterfactual DAG bisection and exact Shapley fault attribution (`scripts/causal_bisect.py`)
+- [Trip the Guard](https://caskeycoding.com/lab/trip-the-guard):
+  planted defects against green checks that stop catching regressions (`scripts/verdict_axioms.py`)
+
 ## Install the skills
 
 Copy or symlink `SKILL.md` into a skills dir Claude Code reads (e.g.
@@ -167,3 +179,8 @@ it. Copy `drain/SKILL.md` to `.claude/skills/drain/SKILL.md` the same way.
 Then `/backlog` and `/drain` are available in that scope. In a Git Bash
 shell on Windows, run `/drain` through `claude -p` with `MSYS_NO_PATHCONV=1`
 set, or the shell rewrites the slash command as a path.
+
+---
+
+If these scripts catch a bug or simplify your own agent workflow, consider
+starring this repository or following [@CaskeyCoding](https://github.com/CaskeyCoding) on GitHub as new verification tools ship.
