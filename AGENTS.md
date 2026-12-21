@@ -10,7 +10,7 @@ file(s) mapped to your task.
 | `SCHEMA.md`, `templates/BACKLOG.template.md` | Edit item schema, loop protocol, or backlog template | `SCHEMA.md`, `CHANGELOG.md` |
 | `SKILL.md` | Edit the `backlog` init/rescan skill | `SKILL.md`, `SCHEMA.md` |
 | `drain/SKILL.md` | Edit the one-item `drain` skill | `drain/SKILL.md`, `SCHEMA.md` |
-| `scripts/*.py` | Edit stdlib-only repo utilities (e.g. `verdict_axioms.py`) | `scripts/verdict_axioms.py` |
+| `scripts/*.py` | Edit stdlib-only repo utilities (`verdict_axioms.py`, `hypercheck.py`) | `scripts/verdict_axioms.py`, `scripts/hypercheck.py` |
 | `tests/test_*.py` | Add or run unit tests (`python -m pytest -q tests` or `python -m unittest discover -s tests`) | `tests/test_verdict_axioms.py` |
 | `README.md`, `CHANGELOG.md` | Update docs or release notes | `README.md`, `CHANGELOG.md` |
 
