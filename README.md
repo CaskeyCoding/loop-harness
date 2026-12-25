@@ -135,10 +135,12 @@ loop-harness/
   scripts/hypercheck.py      # stdlib-only relational hyperproperty and mutant-adequacy engine
   scripts/patch_commute.py   # stdlib-only read-write effect cone and commutativity analyzer
   scripts/causal_bisect.py   # stdlib-only counterfactual DAG bisector and Shapley fault attributor
+  scripts/visual_axioms.py   # stdlib-only perceptual, layout, and motion verifier (VA-1..VA-6)
   tests/test_verdict_axioms.py
   tests/test_hypercheck.py
   tests/test_patch_commute.py
   tests/test_causal_bisect.py
+  tests/test_visual_axioms.py
   templates/BACKLOG.template.md
   CHANGELOG.md               # schema semver history
 ```
@@ -155,12 +157,13 @@ python scripts/verdict_axioms.py --strict       # fail on unannotated escape hat
 python scripts/hypercheck.py --benchmark        # run the 12-kernel relational hyperproperty benchmark
 python scripts/patch_commute.py --benchmark     # run the 36-pair semantic patch commutativity benchmark
 python scripts/causal_bisect.py --benchmark     # run the 120-DAG counterfactual bisection + Shapley benchmark
+python scripts/visual_axioms.py --benchmark     # run the 32-scenario perceptual, layout, and motion benchmark
 python -m unittest discover -s tests            # run unit tests
 ```
 
 ## Interactive workbenches
 
-Three live browser companions on [caskeycoding.com/lab](https://caskeycoding.com/lab)
+Four live browser companions on [caskeycoding.com/lab](https://caskeycoding.com/lab)
 explore the failure modes behind these scripts with no local setup:
 
 - [Point Pins vs. Hyperproperties](https://caskeycoding.com/lab/hyperproperties):
@@ -169,6 +172,8 @@ explore the failure modes behind these scripts with no local setup:
   counterfactual DAG bisection and exact Shapley fault attribution (`scripts/causal_bisect.py`)
 - [Trip the Guard](https://caskeycoding.com/lab/trip-the-guard):
   planted defects against green checks that stop catching regressions (`scripts/verdict_axioms.py`)
+- [Perceptual & Motion Gates](https://caskeycoding.com/lab/visual-axioms):
+  deterministic layout, contrast, dissolve, and registration axioms (`scripts/visual_axioms.py`)
 
 ## Install the skills
 
