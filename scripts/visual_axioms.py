@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-'''visual_axioms.py - pure-stdlib perceptual, layout, and motion axiom verifier.
+'''visual_axioms.py - pure-stdlib perceptual, layout, motion, and CSS token verifier.
 
-Implements six deterministic visual axioms (VA-1 through VA-6), a pure-stdlib
+Implements seven deterministic visual axioms (VA-1 through VA-7), a pure-stdlib
 8-bit PNG decoder and writer (color types 0, 2, 6; all 5 scanline filters),
-scene JSON and multi-frame sequence evaluators, and a 32-scenario benchmark.
+scene JSON, static CSS, and multi-frame sequence evaluators, and a 39-scenario
+benchmark.
 
 Stdlib-only (Python 3.10+). Zero third-party runtime dependencies.
 '''
@@ -12,6 +13,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import re
 import statistics
 import struct
 import sys
@@ -43,6 +45,12 @@ VA5_BACKDROP_JUMP_THRESHOLD = 12.0
 VA5_DISSOLVE_DIP_THRESHOLD_PCT = 8.0
 VA6_SHIFT_THRESHOLD_PX = 4.0
 VA6_ASPECT_THRESHOLD = 0.08
+VA7_MAX_UNRESOLVED = 0
+
+_CSS_PROP_RE = re.compile(r'^(?:--[A-Za-z0-9_-]+|[A-Za-z-][A-Za-z0-9_-]*)$')
+_CSS_CUSTOM_PROP_RE = re.compile(r'^--[A-Za-z0-9_-]+$')
+_CSS_AT_PROPERTY_RE = re.compile(r'^@property\s+(--[A-Za-z0-9_-]+)\b', re.IGNORECASE)
+_CSS_SKIP_DIRS = frozenset({'.git', 'node_modules'})
 
 
 class PNGError(ValueError):
@@ -1206,6 +1214,436 @@ def evaluate_va6(
     )
 
 
+def _strip_css_comments_and_strings(css_text: str) -> str:
+    '''Strip CSS block comments (/* ... */) and string literal contents safely.'''
+    out: list[str] = []
+    n = len(css_text)
+    i = 0
+    while i < n:
+        ch = css_text[i]
+        if ch == '/' and i + 1 < n and css_text[i + 1] == '*':
+            i += 2
+            while i < n:
+                if css_text[i] == '*' and i + 1 < n and css_text[i + 1] == '/':
+                    i += 2
+                    break
+                out.append('\n' if css_text[i] == '\n' else ' ')
+                i += 1
+            out.append(' ')
+            continue
+        if ch in ('"', "'"):
+            quote = ch
+            out.append(quote)
+            i += 1
+            while i < n:
+                c = css_text[i]
+                if c == '\\' and i + 1 < n:
+                    out.append('\n' if css_text[i + 1] == '\n' else ' ')
+                    i += 2
+                    continue
+                if c == quote:
+                    out.append(quote)
+                    i += 1
+                    break
+                out.append('\n' if c == '\n' else ' ')
+                i += 1
+            continue
+        out.append(ch)
+        i += 1
+    return ''.join(out)
+
+
+def _find_top_level_char(text: str, target: str) -> int:
+    depth = 0
+    for idx, ch in enumerate(text):
+        if ch == '(':
+            depth += 1
+        elif ch == ')':
+            depth = max(0, depth - 1)
+        elif ch == target and depth == 0:
+            return idx
+    return -1
+
+
+def _extract_css_declarations(
+    stripped_css: str,
+    *,
+    default_selector: str = '<inline>',
+) -> tuple[list[tuple[str, str, str]], set[str]]:
+    '''Extract (selector, property, value) declarations and @property tokens.'''
+    declarations: list[tuple[str, str, str]] = []
+    at_properties: set[str] = set()
+    block_stack: list[str] = []
+    buf: list[str] = []
+    paren_depth = 0
+
+    def _current_selector() -> str:
+        for entry in reversed(block_stack):
+            if entry and not entry.startswith('@'):
+                return entry
+        if block_stack:
+            return block_stack[-1]
+        return default_selector
+
+    def _flush_decl() -> None:
+        raw = ''.join(buf).strip()
+        buf.clear()
+        if not raw or raw.startswith('@'):
+            return
+        colon = _find_top_level_char(raw, ':')
+        if colon < 0:
+            return
+        prop = raw[:colon].strip()
+        val = raw[colon + 1 :].strip()
+        if not _CSS_PROP_RE.match(prop):
+            return
+        declarations.append((_current_selector(), prop, val))
+
+    for ch in stripped_css:
+        if ch == '(':
+            paren_depth += 1
+            buf.append(ch)
+        elif ch == ')':
+            paren_depth = max(0, paren_depth - 1)
+            buf.append(ch)
+        elif ch == '{' and paren_depth == 0:
+            prelude = ' '.join(''.join(buf).split())
+            buf.clear()
+            m = _CSS_AT_PROPERTY_RE.match(prelude)
+            if m:
+                at_properties.add(m.group(1))
+            block_stack.append(prelude)
+        elif ch == ';' and paren_depth == 0:
+            _flush_decl()
+        elif ch == '}' and paren_depth == 0:
+            _flush_decl()
+            if block_stack:
+                block_stack.pop()
+        else:
+            buf.append(ch)
+
+    _flush_decl()
+    return declarations, at_properties
+
+
+def _iter_top_level_var_calls(expr: str) -> list[tuple[str, str | None, str]]:
+    '''Return top-level (token_name, fallback_or_none, raw_call) from a CSS value.'''
+    calls: list[tuple[str, str | None, str]] = []
+    n = len(expr)
+    i = 0
+    while i < n:
+        if (
+            i + 4 <= n
+            and expr[i : i + 4].lower() == 'var('
+            and (i == 0 or not (expr[i - 1].isalnum() or expr[i - 1] in ('_', '-')))
+        ):
+            start = i
+            j = i + 4
+            depth = 1
+            while j < n and depth > 0:
+                c = expr[j]
+                if c == '(':
+                    depth += 1
+                elif c == ')':
+                    depth -= 1
+                j += 1
+            if depth != 0:
+                break
+            raw_call = expr[start:j]
+            inner = expr[i + 4 : j - 1]
+            comma = _find_top_level_char(inner, ',')
+            if comma >= 0:
+                token = inner[:comma].strip()
+                fallback: str | None = inner[comma + 1 :].strip()
+            else:
+                token = inner.strip()
+                fallback = None
+            calls.append((token, fallback, raw_call))
+            i = j
+        else:
+            i += 1
+    return calls
+
+
+def _validate_var_call(
+    token: str,
+    fallback: str | None,
+    defined_tokens: set[str],
+    *,
+    check_nested_fallbacks: bool = True,
+    chain: tuple[str, ...] = (),
+) -> list[tuple[str, str, tuple[str, ...]]]:
+    '''Recursively validate var(--name[, fallback]).
+
+    Returns a list of (unresolved_token, kind, resolution_chain) failures.
+    '''
+    if not _CSS_CUSTOM_PROP_RE.match(token):
+        return [(token or '<invalid>', 'invalid_css_var_name', chain + (token,))]
+
+    if token in defined_tokens:
+        return []
+
+    next_chain = chain + (token,)
+    if fallback is None:
+        kind = 'undefined_nested_css_token' if chain else 'undefined_css_token'
+        return [(token, kind, next_chain)]
+
+    if fallback.strip() == '':
+        kind = (
+            'undefined_nested_css_token_empty_fallback'
+            if chain
+            else 'undefined_css_token_empty_fallback'
+        )
+        return [(token, kind, next_chain)]
+
+    nested_calls = _iter_top_level_var_calls(fallback)
+    if not nested_calls or not check_nested_fallbacks:
+        return []
+
+    failures: list[tuple[str, str, tuple[str, ...]]] = []
+    for nested_token, nested_fallback, _ in nested_calls:
+        failures.extend(
+            _validate_var_call(
+                nested_token,
+                nested_fallback,
+                defined_tokens,
+                check_nested_fallbacks=check_nested_fallbacks,
+                chain=next_chain,
+            )
+        )
+    return failures
+
+
+def collect_css_files(paths: Sequence[str | Path]) -> list[Path]:
+    '''Expand CSS file and directory paths into a sorted deterministic file list.'''
+    collected: list[Path] = []
+    seen: set[Path] = set()
+    for raw in paths:
+        p = Path(raw)
+        if not p.exists():
+            raise FileNotFoundError(f'CSS path does not exist: {p}')
+        if p.is_file():
+            resolved = p.resolve()
+            if resolved not in seen:
+                seen.add(resolved)
+                collected.append(p)
+        elif p.is_dir():
+            for child in sorted(p.rglob('*.css')):
+                if any(part in _CSS_SKIP_DIRS for part in child.parts):
+                    continue
+                if child.is_file():
+                    resolved = child.resolve()
+                    if resolved not in seen:
+                        seen.add(resolved)
+                        collected.append(child)
+    return collected
+
+
+def _load_css_sources(paths: Sequence[str | Path]) -> list[tuple[str, str]]:
+    files = collect_css_files(paths)
+    return [(str(f), f.read_text(encoding='utf-8')) for f in files]
+
+
+def check_va7_undefined_css_tokens(
+    scene: dict[str, Any] | None = None,
+    *,
+    css_sources: Sequence[tuple[str, str]] | None = None,
+    root_css_sources: Sequence[tuple[str, str]] | None = None,
+    defined_tokens: Sequence[str] | set[str] | None = None,
+    max_unresolved: int = VA7_MAX_UNRESOLVED,
+    check_nested_fallbacks: bool = True,
+) -> AxiomResult:
+    '''VA-7: Undefined CSS custom property and dead-token gate.
+
+    Supports both probe/DOM JSON mode (unresolved_css_vars, stylesheet,
+    stylesheets, inline_styles, defined_custom_properties) and static CSS
+    corpus mode (--css and optional --css-root).
+    '''
+    declared: set[str] = set()
+    if defined_tokens:
+        for tok in defined_tokens:
+            name = str(tok).strip()
+            if _CSS_CUSTOM_PROP_RE.match(name):
+                declared.add(name)
+
+    target_sources: list[tuple[str, str, str]] = []  # (source_label, default_selector, css_text)
+    root_only_sources: list[tuple[str, str]] = []
+
+    if root_css_sources:
+        root_only_sources.extend(root_css_sources)
+    if css_sources:
+        for src_label, css_text in css_sources:
+            target_sources.append((src_label, '<stylesheet>', css_text))
+
+    probe_entries: list[dict[str, Any]] = []
+    if scene is not None:
+        raw_defined = scene.get('defined_custom_properties')
+        if isinstance(raw_defined, dict):
+            for k, v in raw_defined.items():
+                name = str(k).strip()
+                if _CSS_CUSTOM_PROP_RE.match(name) and str(v).strip() != '':
+                    declared.add(name)
+        elif isinstance(raw_defined, (list, tuple, set)):
+            for item in raw_defined:
+                name = str(item).strip()
+                if _CSS_CUSTOM_PROP_RE.match(name):
+                    declared.add(name)
+
+        if isinstance(scene.get('stylesheet'), str) and scene['stylesheet'].strip():
+            target_sources.append(('scene:stylesheet', '<stylesheet>', scene['stylesheet']))
+
+        for idx, sheet in enumerate(scene.get('stylesheets', [])):
+            if isinstance(sheet, str):
+                target_sources.append((f'scene:stylesheets[{idx}]', '<stylesheet>', sheet))
+            elif isinstance(sheet, dict):
+                src = str(sheet.get('sourceHref', sheet.get('source', f'scene:stylesheets[{idx}]')))
+                txt = str(sheet.get('css', sheet.get('text', '')))
+                if txt.strip():
+                    target_sources.append((src, '<stylesheet>', txt))
+
+        for idx, entry in enumerate(scene.get('inline_styles', [])):
+            if isinstance(entry, str):
+                target_sources.append((f'scene:inline_styles[{idx}]', '<inline>', entry))
+            elif isinstance(entry, dict):
+                selector = str(entry.get('selector', entry.get('id', f'inline_{idx}')))
+                source = str(entry.get('sourceHref', entry.get('source', f'inline:{selector}')))
+                if 'style' in entry and isinstance(entry['style'], str):
+                    target_sources.append((source, selector, entry['style']))
+                elif 'property' in entry and 'value' in entry:
+                    decl_css = f"{entry['property']}: {entry['value']};"
+                    target_sources.append((source, selector, decl_css))
+
+        for item in scene.get('unresolved_css_vars', []):
+            if isinstance(item, dict):
+                probe_entries.append(item)
+
+    # Pass 1: strip comments/strings and collect all declared custom properties
+    for _, css_text in root_only_sources:
+        stripped = _strip_css_comments_and_strings(css_text)
+        decls, at_props = _extract_css_declarations(stripped)
+        declared.update(at_props)
+        for _, prop, val in decls:
+            if prop.startswith('--') and val.strip() != '':
+                declared.add(prop)
+
+    parsed_targets: list[tuple[str, list[tuple[str, str, str]]]] = []
+    for src_label, default_sel, css_text in target_sources:
+        stripped = _strip_css_comments_and_strings(css_text)
+        decls, at_props = _extract_css_declarations(stripped, default_selector=default_sel)
+        declared.update(at_props)
+        for _, prop, val in decls:
+            if prop.startswith('--') and val.strip() != '':
+                declared.add(prop)
+        parsed_targets.append((src_label, decls))
+
+    # Pass 2: validate every var(...) expression in target declarations + probe entries
+    violations: list[Violation] = []
+    var_calls_checked = 0
+
+    for src_label, decls in parsed_targets:
+        for selector, prop, val in decls:
+            calls = _iter_top_level_var_calls(val)
+            for token, fallback, raw_call in calls:
+                var_calls_checked += 1
+                failures = _validate_var_call(
+                    token,
+                    fallback,
+                    declared,
+                    check_nested_fallbacks=check_nested_fallbacks,
+                )
+                for bad_tok, kind, chain in failures:
+                    chain_str = ' -> '.join(chain)
+                    violations.append(
+                        Violation(
+                            axiom='VA-7',
+                            kind=kind,
+                            detail=(
+                                f'{src_label} ({selector}) {prop}: unresolved {bad_tok} '
+                                f'in {raw_call} (chain: {chain_str})'
+                            ),
+                            measured=1.0,
+                            threshold=float(max_unresolved),
+                            subject=f'{src_label}::{selector}::{prop}::{bad_tok}',
+                        )
+                    )
+
+    for idx, entry in enumerate(probe_entries):
+        token = str(entry.get('token', '')).strip()
+        selector = str(entry.get('selector', f'element_{idx}')).strip()
+        prop = str(entry.get('property', 'style')).strip()
+        source_href = str(
+            entry.get('sourceHref', entry.get('source_href', entry.get('source', 'dom')))
+        ).strip()
+        fallback_val = entry.get('fallback')
+        var_calls_checked += 1
+
+        if fallback_val is not None and str(fallback_val).strip() != '':
+            stripped_fb = _strip_css_comments_and_strings(str(fallback_val)).strip()
+            nested_calls = _iter_top_level_var_calls(stripped_fb)
+            if not nested_calls or not check_nested_fallbacks:
+                continue
+            nested_failures: list[tuple[str, str, tuple[str, ...]]] = []
+            for nt, nfb, _ in nested_calls:
+                nested_failures.extend(
+                    _validate_var_call(
+                        nt,
+                        nfb,
+                        declared,
+                        check_nested_fallbacks=check_nested_fallbacks,
+                        chain=(token,),
+                    )
+                )
+            if not nested_failures:
+                continue
+            for bad_tok, kind, chain in nested_failures:
+                chain_str = ' -> '.join(chain)
+                violations.append(
+                    Violation(
+                        axiom='VA-7',
+                        kind=kind,
+                        detail=(
+                            f'{source_href} ({selector}) {prop}: unresolved probe token '
+                            f'{bad_tok} (chain: {chain_str})'
+                        ),
+                        measured=1.0,
+                        threshold=float(max_unresolved),
+                        subject=f'{source_href}::{selector}::{prop}::{bad_tok}',
+                    )
+                )
+        else:
+            violations.append(
+                Violation(
+                    axiom='VA-7',
+                    kind='probe_unresolved_css_var',
+                    detail=(
+                        f'{source_href} ({selector}) {prop}: unresolved CSS custom '
+                        f'property {token or "<missing>"} without fallback'
+                    ),
+                    measured=1.0,
+                    threshold=float(max_unresolved),
+                    subject=f'{source_href}::{selector}::{prop}::{token}',
+                )
+            )
+
+    return AxiomResult(
+        axiom='VA-7',
+        passed=len(violations) <= max_unresolved,
+        violations=tuple(violations),
+        metrics={
+            'defined_tokens_count': len(declared),
+            'sources_scanned': len(target_sources),
+            'root_sources_loaded': len(root_only_sources),
+            'probe_entries_checked': len(probe_entries),
+            'var_calls_checked': var_calls_checked,
+            'unresolved_count': len(violations),
+            'max_unresolved': max_unresolved,
+        },
+    )
+
+
+evaluate_va7 = check_va7_undefined_css_tokens
+
+
 def evaluate_scene(
     scene: dict[str, Any],
     *,
@@ -1218,6 +1656,7 @@ def evaluate_scene(
         evaluate_va2(scene),
         evaluate_va3(scene),
         evaluate_va4(scene, image=image),
+        check_va7_undefined_css_tokens(scene),
     ]
 
 
@@ -1233,7 +1672,7 @@ def evaluate_frames(
 
 
 # ---------------------------------------------------------------------------
-# Synthetic raster helpers and 32-scenario deterministic benchmark
+# Synthetic raster helpers and 39-scenario deterministic benchmark
 # ---------------------------------------------------------------------------
 
 
@@ -1429,7 +1868,49 @@ def _benchmark_scenarios() -> list[dict[str, Any]]:
         }
     )
 
-    # --- 24 Planted Violations (4 per axiom VA-1..VA-6) ---
+    scale_tokens = {
+        '--space-1': '0.25rem',
+        '--space-2': '0.5rem',
+        '--space-3': '0.75rem',
+        '--space-4': '1rem',
+        '--space-6': '1.5rem',
+        '--space-8': '2rem',
+    }
+    scenarios.append(
+        {
+            'name': 'ctrl_09_va7_defined_css_token',
+            'expected_pass': True,
+            'expected_axiom': None,
+            'scene': {
+                'defined_custom_properties': scale_tokens,
+                'stylesheet': '.panel { padding: var(--space-6); gap: var(--space-4); }',
+            },
+        }
+    )
+    scenarios.append(
+        {
+            'name': 'ctrl_10_va7_undefined_token_with_fallback',
+            'expected_pass': True,
+            'expected_axiom': None,
+            'scene': {
+                'defined_custom_properties': scale_tokens,
+                'stylesheet': '.panel { padding: var(--space-5, 1.25rem); }',
+            },
+        }
+    )
+    scenarios.append(
+        {
+            'name': 'ctrl_11_va7_nested_var_resolved_fallback',
+            'expected_pass': True,
+            'expected_axiom': None,
+            'scene': {
+                'defined_custom_properties': scale_tokens,
+                'stylesheet': '.panel { margin: var(--missing, var(--space-6)); }',
+            },
+        }
+    )
+
+    # --- 28 Planted Violations (4 per axiom VA-1..VA-7) ---
     # VA-1 (4)
     scenarios.append(
         {
@@ -1773,11 +2254,65 @@ def _benchmark_scenarios() -> list[dict[str, Any]]:
         }
     )
 
+    # VA-7 (4)
+    scenarios.append(
+        {
+            'name': 'viol_25_va7_undefined_space_5_token',
+            'expected_pass': False,
+            'expected_axiom': 'VA-7',
+            'scene': {
+                'defined_custom_properties': scale_tokens,
+                'stylesheet': '.card { padding: var(--space-5); }',
+            },
+        }
+    )
+    scenarios.append(
+        {
+            'name': 'viol_26_va7_nested_missing_fallbacks',
+            'expected_pass': False,
+            'expected_axiom': 'VA-7',
+            'scene': {
+                'defined_custom_properties': scale_tokens,
+                'stylesheet': '.card { gap: var(--missing-a, var(--missing-b)); }',
+            },
+        }
+    )
+    scenarios.append(
+        {
+            'name': 'viol_27_va7_missing_inline_style_token',
+            'expected_pass': False,
+            'expected_axiom': 'VA-7',
+            'scene': {
+                'defined_custom_properties': scale_tokens,
+                'inline_styles': [
+                    {'selector': '#hero-cta', 'style': 'margin-top: var(--space-5);'},
+                ],
+            },
+        }
+    )
+    scenarios.append(
+        {
+            'name': 'viol_28_va7_probe_unresolved_css_var',
+            'expected_pass': False,
+            'expected_axiom': 'VA-7',
+            'scene': {
+                'unresolved_css_vars': [
+                    {
+                        'token': '--space-5',
+                        'selector': '.article-card',
+                        'property': 'padding',
+                        'sourceHref': 'globals.css',
+                    }
+                ],
+            },
+        }
+    )
+
     return scenarios
 
 
 def run_benchmark() -> dict[str, Any]:
-    '''Execute the 32-scenario benchmark (8 clean controls + 24 planted violations).'''
+    '''Execute the 39-scenario benchmark (11 clean controls + 28 planted violations).'''
     t0 = time.perf_counter()
     scenarios = _benchmark_scenarios()
     records: list[dict[str, Any]] = []
@@ -1874,19 +2409,33 @@ def build_benchmark_text(report: dict[str, Any]) -> str:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description='Pure-stdlib visual, layout, and motion axiom verifier (VA-1..VA-6).'
+        description='Pure-stdlib visual, layout, motion, and CSS token axiom verifier (VA-1..VA-7).'
     )
     parser.add_argument(
         '--scene-json',
         type=str,
         default=None,
-        help='Path to a scene JSON snapshot for VA-1..VA-4 evaluation.',
+        help='Path to a scene JSON snapshot for VA-1..VA-4 and VA-7 evaluation.',
     )
     parser.add_argument(
         '--screenshot',
         type=str,
         default=None,
         help='Optional PNG path for pixel-sampled VA-4 background contrast checks.',
+    )
+    parser.add_argument(
+        '--css',
+        nargs='+',
+        action='extend',
+        default=None,
+        help='CSS file(s) or directory(ies) to scan statically for VA-7 undefined custom properties.',
+    )
+    parser.add_argument(
+        '--css-root',
+        nargs='+',
+        action='extend',
+        default=None,
+        help='Optional CSS token root file(s) or directory(ies) providing custom property declarations for VA-7.',
     )
     parser.add_argument(
         '--frames',
@@ -1903,7 +2452,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         '--benchmark',
         action='store_true',
-        help='Run the 32-scenario deterministic benchmark (8 controls + 24 planted violations).',
+        help='Run the 39-scenario deterministic benchmark (11 controls + 28 planted violations).',
     )
     parser.add_argument(
         '--json',
@@ -1923,8 +2472,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
 
-    if not args.benchmark and not args.scene_json and not args.frames:
-        parser.error('specify at least one of --scene-json, --frames, or --benchmark')
+    if not args.benchmark and not args.scene_json and not args.frames and not args.css:
+        parser.error('specify at least one of --scene-json, --css, --frames, or --benchmark')
 
     if args.benchmark:
         report = run_benchmark()
@@ -1943,6 +2492,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         scene = json.loads(Path(args.scene_json).read_text(encoding='utf-8'))
         img = load_png(args.screenshot) if args.screenshot else None
         results.extend(evaluate_scene(scene, image=img))
+
+    if args.css:
+        css_sources = _load_css_sources(args.css)
+        root_sources = _load_css_sources(args.css_root) if args.css_root else None
+        results.append(
+            check_va7_undefined_css_tokens(
+                css_sources=css_sources,
+                root_css_sources=root_sources,
+            )
+        )
 
     if args.frames:
         imgs = [load_png(p) for p in args.frames]

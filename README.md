@@ -135,7 +135,7 @@ loop-harness/
   scripts/hypercheck.py      # stdlib-only relational hyperproperty and mutant-adequacy engine
   scripts/patch_commute.py   # stdlib-only read-write effect cone and commutativity analyzer
   scripts/causal_bisect.py   # stdlib-only counterfactual DAG bisector and Shapley fault attributor
-  scripts/visual_axioms.py   # stdlib-only perceptual, layout, and motion verifier (VA-1..VA-6)
+  scripts/visual_axioms.py   # stdlib-only perceptual, layout, motion, and CSS token verifier (VA-1..VA-7)
   scripts/temporal_axioms.py # stdlib-only workflow protocol and crash-resume verifier (TA-1..TA-5)
   scripts/ci_slice.py        # stdlib-only dependency-cone CI slicer (CS-1..CS-3)
   tests/test_verdict_axioms.py
@@ -161,7 +161,7 @@ python scripts/verdict_axioms.py --strict       # fail on unannotated escape hat
 python scripts/hypercheck.py --benchmark        # run the 12-kernel relational hyperproperty benchmark
 python scripts/patch_commute.py --benchmark     # run the 36-pair semantic patch commutativity benchmark
 python scripts/causal_bisect.py --benchmark     # run the 120-DAG counterfactual bisection + Shapley benchmark
-python scripts/visual_axioms.py --benchmark     # run the 32-scenario perceptual, layout, and motion benchmark
+python scripts/visual_axioms.py --benchmark     # run the 39-scenario perceptual, layout, motion, and CSS token benchmark
 python scripts/temporal_axioms.py --benchmark   # run the 30-scenario workflow protocol and crash-resume benchmark
 python scripts/ci_slice.py --benchmark          # run the 24-scenario dependency-cone CI slicing benchmark
 python -m unittest discover -s tests            # run unit tests
@@ -179,7 +179,7 @@ explore the failure modes behind these scripts with no local setup:
 - [Trip the Guard](https://caskeycoding.com/lab/trip-the-guard):
   planted defects against green checks that stop catching regressions (`scripts/verdict_axioms.py`)
 - [Perceptual & Motion Gates](https://caskeycoding.com/lab/visual-axioms):
-  deterministic layout, contrast, dissolve, and registration axioms (`scripts/visual_axioms.py`)
+  deterministic layout, contrast, dissolve, registration, and dead-CSS-token axioms (`scripts/visual_axioms.py`, `VA-1..VA-7`)
 
 ## Install the skills
 

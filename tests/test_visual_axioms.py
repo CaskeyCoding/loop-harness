@@ -250,9 +250,74 @@ class VisualAxiomControlTests(unittest.TestCase):
         self.assertEqual(big_res.metrics['transitions'][0]['dx'], 10)
         self.assertEqual(big_res.metrics['transitions'][0]['dy'], 6)
 
+    def test_va7_positive_and_negative_controls(self) -> None:
+        tokens = {
+            '--space-1': '0.25rem',
+            '--space-2': '0.5rem',
+            '--space-3': '0.75rem',
+            '--space-4': '1rem',
+            '--space-6': '1.5rem',
+            '--space-8': '2rem',
+        }
+        clean_css = '''
+        /* --fake-comment-token: 1px; var(--commented-out) */
+        .ok {
+            padding: var(--space-6);
+            margin: var(--space-5, 1.25rem);
+            gap: var(--missing, var(--space-6));
+            border-radius: var(--a, var(--b, 8px));
+            width: calc(100% - var(--space-4));
+            content: "var(--inside-string-ignored)";
+            --local-pad: var(--space-3);
+            padding-left: var(--local-pad);
+        }
+        .quoted-fallback::after {
+            content: var(--missing-label, "fallback");
+        }
+        '''
+        clean_res = VA.check_va7_undefined_css_tokens(
+            {'defined_custom_properties': tokens, 'stylesheet': clean_css}
+        )
+        self.assertTrue(clean_res.passed)
+        self.assertEqual(len(clean_res.violations), 0)
+        self.assertGreaterEqual(clean_res.metrics['var_calls_checked'], 7)
+
+        dirty_css = '''
+        /* --space-5: 1.25rem; */
+        .broken {
+            padding: var(--space-5);
+            gap: var(--missing-a, var(--missing-b));
+            margin: var(--space-5, /* empty fallback */);
+        }
+        '''
+        dirty_res = VA.check_va7_undefined_css_tokens(
+            {
+                'defined_custom_properties': tokens,
+                'stylesheet': dirty_css,
+                'inline_styles': [
+                    {'selector': '#cta', 'style': 'margin-bottom: var(--space-7);'},
+                ],
+                'unresolved_css_vars': [
+                    {
+                        'token': '--surface-ghost',
+                        'selector': '.panel',
+                        'property': 'background-color',
+                        'sourceHref': 'globals.css',
+                    }
+                ],
+            }
+        )
+        self.assertFalse(dirty_res.passed)
+        self.assertEqual(len(dirty_res.violations), 5)
+        kinds = {v.kind for v in dirty_res.violations}
+        self.assertIn('undefined_css_token', kinds)
+        self.assertIn('undefined_nested_css_token', kinds)
+        self.assertIn('undefined_css_token_empty_fallback', kinds)
+        self.assertIn('probe_unresolved_css_var', kinds)
+
 
 class PlantedMutantKillTests(unittest.TestCase):
-    def test_six_of_six_axiom_weakening_mutants_caught(self) -> None:
+    def test_seven_of_seven_axiom_weakening_mutants_caught(self) -> None:
         # Each mutant weakens one axiom threshold so it stops catching a planted
         # defect that the canonical evaluator catches.
         mutants = [
@@ -362,6 +427,22 @@ class PlantedMutantKillTests(unittest.TestCase):
                     aspect_threshold=0.90,
                 ).passed,
             ),
+            (
+                'mutant_va7_ignored_nested_fallback',
+                lambda: VA.check_va7_undefined_css_tokens(
+                    {
+                        'defined_custom_properties': ['--space-4', '--space-6'],
+                        'stylesheet': '.card { gap: var(--missing-a, var(--missing-b)); }',
+                    }
+                ).passed,
+                lambda: VA.check_va7_undefined_css_tokens(
+                    {
+                        'defined_custom_properties': ['--space-4', '--space-6'],
+                        'stylesheet': '.card { gap: var(--missing-a, var(--missing-b)); }',
+                    },
+                    check_nested_fallbacks=False,
+                ).passed,
+            ),
         ]
 
         killed = 0
@@ -373,7 +454,7 @@ class PlantedMutantKillTests(unittest.TestCase):
             if (not canonical_passed) and mutant_passed:
                 killed += 1
 
-        self.assertEqual(killed, 6)
+        self.assertEqual(killed, 7)
 
 
 class BenchmarkAndCLITests(unittest.TestCase):
@@ -383,10 +464,10 @@ class BenchmarkAndCLITests(unittest.TestCase):
             rc = VA.main(['--benchmark', '--json', '--strict'])
         self.assertEqual(rc, 0)
         report = json.loads(buf.getvalue())
-        self.assertEqual(report['scenarios_total'], 32)
-        self.assertEqual(report['controls_total'], 8)
-        self.assertEqual(report['violations_total'], 24)
-        self.assertEqual(report['true_positives'], 24)
+        self.assertEqual(report['scenarios_total'], 39)
+        self.assertEqual(report['controls_total'], 11)
+        self.assertEqual(report['violations_total'], 28)
+        self.assertEqual(report['true_positives'], 28)
         self.assertEqual(report['false_positives'], 0)
         self.assertEqual(report['recall'], 1.0)
         self.assertEqual(report['false_positive_rate'], 0.0)
@@ -396,8 +477,8 @@ class BenchmarkAndCLITests(unittest.TestCase):
         with redirect_stdout(text_buf):
             rc_text = VA.main(['--benchmark'])
         self.assertEqual(rc_text, 0)
-        self.assertIn('24/24', text_buf.getvalue())
-        self.assertIn('0/8', text_buf.getvalue())
+        self.assertIn('28/28', text_buf.getvalue())
+        self.assertIn('0/11', text_buf.getvalue())
 
     def test_cli_strict_exit_codes_for_scene_and_frames(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -465,6 +546,69 @@ class BenchmarkAndCLITests(unittest.TestCase):
             with redirect_stdout(buf_unstacked):
                 rc_unstacked = VA.main(['--frames', str(p1), str(p2), '--dissolve-mode', 'unstacked', '--strict'])
             self.assertEqual(rc_unstacked, 1)
+
+    def test_cli_css_and_css_root_static_mode(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            tokens_dir = tmp / 'tokens'
+            comp_dir = tmp / 'components'
+            tokens_dir.mkdir()
+            comp_dir.mkdir()
+
+            root_css = tokens_dir / 'globals.css'
+            root_css.write_text(
+                ':root { --space-1: 0.25rem; --space-2: 0.5rem; --space-3: 0.75rem; '
+                '--space-4: 1rem; --space-6: 1.5rem; --space-8: 2rem; }\n',
+                encoding='utf-8',
+            )
+            clean_css = comp_dir / 'clean.css'
+            clean_css.write_text(
+                '/* var(--ignored-comment) */\n'
+                '.card {\n'
+                '  padding: var(--space-6);\n'
+                '  margin: var(--space-5, 1.25rem);\n'
+                '  gap: var(--missing, var(--space-6));\n'
+                '  border-radius: var(--a, var(--b, 8px));\n'
+                '  content: "var(--ignored-string)";\n'
+                '}\n',
+                encoding='utf-8',
+            )
+            broken_css = comp_dir / 'broken.css'
+            broken_css.write_text(
+                '.bad {\n'
+                '  padding: var(--space-5);\n'
+                '  gap: var(--missing-a, var(--missing-b));\n'
+                '}\n',
+                encoding='utf-8',
+            )
+
+            out_ok = io.StringIO()
+            with redirect_stdout(out_ok):
+                rc_ok = VA.main(['--css', str(clean_css), '--css-root', str(tokens_dir), '--strict', '--json'])
+            self.assertEqual(rc_ok, 0)
+            payload_ok = json.loads(out_ok.getvalue())
+            self.assertTrue(payload_ok['passed'])
+            self.assertEqual(payload_ok['results'][0]['axiom'], 'VA-7')
+
+            out_no_root = io.StringIO()
+            with redirect_stdout(out_no_root):
+                rc_no_root = VA.main(['--css', str(clean_css), '--strict', '--json'])
+            self.assertEqual(rc_no_root, 1)
+            self.assertFalse(json.loads(out_no_root.getvalue())['passed'])
+
+            out_bad = io.StringIO()
+            with redirect_stdout(out_bad):
+                rc_bad = VA.main(['--css', str(broken_css), '--css-root', str(root_css), '--strict', '--json'])
+            self.assertEqual(rc_bad, 1)
+            payload_bad = json.loads(out_bad.getvalue())
+            self.assertFalse(payload_bad['passed'])
+            self.assertEqual(len(payload_bad['results'][0]['violations']), 2)
+
+            out_dir = io.StringIO()
+            with redirect_stdout(out_dir):
+                rc_dir = VA.main(['--css', str(comp_dir), '--css-root', str(tokens_dir), '--strict', '--json'])
+            self.assertEqual(rc_dir, 1)
+            self.assertFalse(json.loads(out_dir.getvalue())['passed'])
 
 
 if __name__ == '__main__':
