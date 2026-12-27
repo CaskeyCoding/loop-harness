@@ -161,11 +161,25 @@ python scripts/verdict_axioms.py --strict       # fail on unannotated escape hat
 python scripts/hypercheck.py --benchmark        # run the 12-kernel relational hyperproperty benchmark
 python scripts/patch_commute.py --benchmark     # run the 36-pair semantic patch commutativity benchmark
 python scripts/causal_bisect.py --benchmark     # run the 120-DAG counterfactual bisection + Shapley benchmark
-python scripts/visual_axioms.py --benchmark     # run the 39-scenario perceptual, layout, motion, and CSS token benchmark
+python scripts/visual_axioms.py --benchmark     # run the 41-scenario perceptual, layout, motion, and CSS token benchmark
 python scripts/temporal_axioms.py --benchmark   # run the 30-scenario workflow protocol and crash-resume benchmark
 python scripts/ci_slice.py --benchmark          # run the 24-scenario dependency-cone CI slicing benchmark
 python -m unittest discover -s tests            # run unit tests
 ```
+
+`visual_axioms.py` measures the VA-5 brightness dip from a captured frame, not
+from a declared compositing mode. Pass one mid-dissolve PNG per transition:
+
+```text
+python scripts/visual_axioms.py --frames a.png b.png --mid-frames mid.png --strict
+```
+
+Without `--mid-frames` the dip is not checked: the text output marks VA-5 as
+`[PARTIAL]` with `mid_dissolve_dip: not measured`, and the JSON output sets
+`fully_measured` to false and lists it under `not_measured`. `--strict` exits 1
+on violations only, so a gate that needs the dip must supply the mid frames and
+read `fully_measured`. `--dissolve-mode` is kept as a reference label
+(`modelled_dip_pct` in the metrics) and never decides pass or fail.
 
 ## Interactive workbenches
 

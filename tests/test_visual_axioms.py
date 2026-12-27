@@ -197,11 +197,16 @@ class VisualAxiomControlTests(unittest.TestCase):
         f2 = VA.make_synthetic_frame(48, 48, bg_rgb=(24, 24, 26), rect=(14, 14, 20, 20))
         f_jump = VA.make_synthetic_frame(48, 48, bg_rgb=(64, 64, 64), rect=(14, 14, 20, 20))
 
-        stacked_ok = VA.evaluate_va5([f1, f2], dissolve_mode='stacked')
+        stacked_ok = VA.evaluate_va5(
+            [f1, f2], mid_frames=[VA.blend_frames(f1, f2, 0.5, 0.5)], dissolve_mode='stacked'
+        )
         self.assertTrue(stacked_ok.passed)
         self.assertEqual(stacked_ok.metrics['max_dissolve_dip_pct'], 0.0)
+        self.assertEqual(stacked_ok.metrics['dip_status'], 'measured')
 
-        unstacked_fail = VA.evaluate_va5([f1, f2], dissolve_mode='unstacked')
+        unstacked_fail = VA.evaluate_va5(
+            [f1, f2], mid_frames=[VA.blend_frames(f1, f2, 0.25, 0.5)], dissolve_mode='unstacked'
+        )
         self.assertFalse(unstacked_fail.passed)
         self.assertEqual(unstacked_fail.violations[0].kind, 'mid_dissolve_brightness_dip')
         self.assertGreater(unstacked_fail.metrics['max_dissolve_dip_pct'], 20.0)
@@ -316,6 +321,129 @@ class VisualAxiomControlTests(unittest.TestCase):
         self.assertIn('probe_unresolved_css_var', kinds)
 
 
+class MeasuredDissolveDipTests(unittest.TestCase):
+    '''VA-5 dip must come from a captured mid-dissolve frame, never from the declared mode.'''
+
+    RECT = (14, 14, 20, 20)
+
+    def _endpoints(self):
+        f1 = VA.make_synthetic_frame(48, 48, bg_rgb=(22, 22, 24), rect=self.RECT, fg_rgb=(200, 200, 200))
+        f2 = VA.make_synthetic_frame(48, 48, bg_rgb=(24, 24, 26), rect=self.RECT, fg_rgb=(210, 210, 210))
+        return f1, f2
+
+    def _dark_mid(self):
+        # Roughly half the brightness of either endpoint: a real black dip.
+        return VA.make_synthetic_frame(48, 48, bg_rgb=(11, 11, 12), rect=self.RECT, fg_rgb=(100, 100, 100))
+
+    def _clean_mid(self):
+        # Between the two endpoints everywhere: no dip.
+        return VA.make_synthetic_frame(48, 48, bg_rgb=(23, 23, 25), rect=self.RECT, fg_rgb=(205, 205, 205))
+
+    def test_no_mid_frame_reports_dip_not_measured_in_both_modes(self) -> None:
+        f1, f2 = self._endpoints()
+        for mode in ('stacked', 'unstacked'):
+            with self.subTest(mode=mode):
+                res = VA.evaluate_va5([f1, f2], dissolve_mode=mode)
+                self.assertIsNone(res.metrics['max_dissolve_dip_pct'])
+                self.assertEqual(res.metrics['dip_status'], 'not_measured')
+                self.assertEqual(res.not_measured, ('mid_dissolve_dip',))
+                self.assertIsNone(res.metrics['transitions'][0]['dissolve_dip_pct'])
+                self.assertEqual(res.metrics['transitions'][0]['dip_source'], 'not_measured')
+                self.assertEqual([v.kind for v in res.violations], [])
+
+    def test_stacked_declaration_cannot_hide_a_measured_dip(self) -> None:
+        f1, f2 = self._endpoints()
+        res = VA.evaluate_va5([f1, f2], mid_frames=[self._dark_mid()], dissolve_mode='stacked')
+        self.assertFalse(res.passed)
+        self.assertEqual([v.kind for v in res.violations], ['mid_dissolve_brightness_dip'])
+        self.assertGreater(res.violations[0].measured, 40.0)
+        self.assertEqual(res.metrics['dip_status'], 'measured')
+        self.assertEqual(res.not_measured, ())
+        self.assertEqual(res.metrics['transitions'][0]['dip_source'], 'measured')
+
+    def test_unstacked_declaration_does_not_fail_a_clean_measured_frame(self) -> None:
+        f1, f2 = self._endpoints()
+        res = VA.evaluate_va5([f1, f2], mid_frames=[self._clean_mid()], dissolve_mode='unstacked')
+        self.assertTrue(res.passed)
+        self.assertEqual(res.metrics['max_dissolve_dip_pct'], 0.0)
+        self.assertEqual(res.not_measured, ())
+
+    def test_dip_threshold_decides_at_the_boundary(self) -> None:
+        flat_a = VA.make_synthetic_frame(16, 16, bg_rgb=(100, 100, 100))
+        within = VA.make_synthetic_frame(16, 16, bg_rgb=(93, 93, 93))
+        beyond = VA.make_synthetic_frame(16, 16, bg_rgb=(91, 91, 91))
+        ok = VA.evaluate_va5([flat_a, flat_a], mid_frames=[within])
+        self.assertTrue(ok.passed)
+        self.assertAlmostEqual(ok.metrics['max_dissolve_dip_pct'], 7.0, places=3)
+        bad = VA.evaluate_va5([flat_a, flat_a], mid_frames=[beyond])
+        self.assertFalse(bad.passed)
+        self.assertAlmostEqual(bad.metrics['max_dissolve_dip_pct'], 9.0, places=3)
+
+    def test_partial_mid_frames_and_bad_inputs(self) -> None:
+        f1, f2 = self._endpoints()
+        res = VA.evaluate_va5([f1, f2, f1], mid_frames=[self._clean_mid(), None])
+        self.assertTrue(res.passed)
+        self.assertEqual(res.metrics['dip_status'], 'partial')
+        self.assertEqual(res.not_measured, ('mid_dissolve_dip',))
+        self.assertEqual(
+            [t['dip_source'] for t in res.metrics['transitions']],
+            ['measured', 'not_measured'],
+        )
+        with self.assertRaises(ValueError):
+            VA.evaluate_va5([f1, f2, f1], mid_frames=[self._clean_mid()])
+        with self.assertRaises(ValueError):
+            VA.evaluate_va5([f1, f2], mid_frames=[VA.make_synthetic_frame(32, 32)])
+
+    def test_cli_mid_frames_drive_the_verdict_and_absence_is_stated(self) -> None:
+        f1, f2 = self._endpoints()
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            paths = {}
+            for name, img in (('a', f1), ('b', f2), ('dark', self._dark_mid()), ('clean', self._clean_mid())):
+                paths[name] = str(VA.save_png(tmp / f'{name}.png', img.width, img.height, img.pixels, color_type=2))
+
+            def run(*extra: str) -> tuple[int, str]:
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    rc = VA.main(['--frames', paths['a'], paths['b'], '--strict', *extra])
+                return rc, buf.getvalue()
+
+            rc_dark, out_dark = run('--mid-frames', paths['dark'], '--dissolve-mode', 'stacked')
+            self.assertEqual(rc_dark, 1)
+            self.assertIn('[FAIL] VA-5', out_dark)
+            self.assertIn('mid_dissolve_brightness_dip', out_dark)
+
+            rc_clean, out_clean = run('--mid-frames', paths['clean'], '--dissolve-mode', 'unstacked')
+            self.assertEqual(rc_clean, 0)
+            self.assertIn('[PASS] VA-5', out_clean)
+
+            for mode in ('stacked', 'unstacked'):
+                rc_none, out_none = run('--dissolve-mode', mode)
+                self.assertEqual(rc_none, 0)
+                self.assertNotIn('[PASS] VA-5', out_none)
+                self.assertIn('[PARTIAL] VA-5', out_none)
+                self.assertIn('mid_dissolve_dip: not measured', out_none)
+
+            rc_json, out_json = run('--json')
+            payload = json.loads(out_json)
+            self.assertEqual(rc_json, 0)
+            self.assertFalse(payload['fully_measured'])
+            self.assertEqual(payload['not_measured'], ['VA-5:mid_dissolve_dip'])
+
+            rc_skip, out_skip = run('--mid-frames', '-')
+            self.assertEqual(rc_skip, 0)
+            self.assertIn('[PARTIAL] VA-5', out_skip)
+
+    def test_benchmark_carries_the_measured_dip_cases(self) -> None:
+        report = VA.run_benchmark()
+        by_name = {r['name']: r for r in report['records']}
+        planted = by_name['viol_29_va5_stacked_declared_measured_dip']
+        self.assertFalse(planted['actual_pass'])
+        self.assertEqual(planted['failed_axioms'], ['VA-5'])
+        control = by_name['ctrl_12_va5_unstacked_declared_measured_clean']
+        self.assertTrue(control['actual_pass'])
+
+
 class PlantedMutantKillTests(unittest.TestCase):
     def test_seven_of_seven_axiom_weakening_mutants_caught(self) -> None:
         # Each mutant weakens one axiom threshold so it stops catching a planted
@@ -398,12 +526,28 @@ class PlantedMutantKillTests(unittest.TestCase):
                         VA.make_synthetic_frame(48, 48, bg_rgb=(50, 50, 50), rect=(14, 14, 20, 20)),
                         VA.make_synthetic_frame(48, 48, bg_rgb=(22, 22, 22), rect=(14, 14, 20, 20)),
                     ],
+                    mid_frames=[
+                        VA.blend_frames(
+                            VA.make_synthetic_frame(48, 48, bg_rgb=(50, 50, 50), rect=(14, 14, 20, 20)),
+                            VA.make_synthetic_frame(48, 48, bg_rgb=(22, 22, 22), rect=(14, 14, 20, 20)),
+                            0.25,
+                            0.5,
+                        )
+                    ],
                     dissolve_mode='unstacked',
                 ).passed,
                 lambda: VA.evaluate_va5(
                     [
                         VA.make_synthetic_frame(48, 48, bg_rgb=(50, 50, 50), rect=(14, 14, 20, 20)),
                         VA.make_synthetic_frame(48, 48, bg_rgb=(22, 22, 22), rect=(14, 14, 20, 20)),
+                    ],
+                    mid_frames=[
+                        VA.blend_frames(
+                            VA.make_synthetic_frame(48, 48, bg_rgb=(50, 50, 50), rect=(14, 14, 20, 20)),
+                            VA.make_synthetic_frame(48, 48, bg_rgb=(22, 22, 22), rect=(14, 14, 20, 20)),
+                            0.25,
+                            0.5,
+                        )
                     ],
                     dissolve_mode='unstacked',
                     backdrop_jump_threshold=100.0,
@@ -464,10 +608,10 @@ class BenchmarkAndCLITests(unittest.TestCase):
             rc = VA.main(['--benchmark', '--json', '--strict'])
         self.assertEqual(rc, 0)
         report = json.loads(buf.getvalue())
-        self.assertEqual(report['scenarios_total'], 39)
-        self.assertEqual(report['controls_total'], 11)
-        self.assertEqual(report['violations_total'], 28)
-        self.assertEqual(report['true_positives'], 28)
+        self.assertEqual(report['scenarios_total'], 41)
+        self.assertEqual(report['controls_total'], 12)
+        self.assertEqual(report['violations_total'], 29)
+        self.assertEqual(report['true_positives'], 29)
         self.assertEqual(report['false_positives'], 0)
         self.assertEqual(report['recall'], 1.0)
         self.assertEqual(report['false_positive_rate'], 0.0)
@@ -477,8 +621,8 @@ class BenchmarkAndCLITests(unittest.TestCase):
         with redirect_stdout(text_buf):
             rc_text = VA.main(['--benchmark'])
         self.assertEqual(rc_text, 0)
-        self.assertIn('28/28', text_buf.getvalue())
-        self.assertIn('0/11', text_buf.getvalue())
+        self.assertIn('29/29', text_buf.getvalue())
+        self.assertIn('0/12', text_buf.getvalue())
 
     def test_cli_strict_exit_codes_for_scene_and_frames(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -542,9 +686,14 @@ class BenchmarkAndCLITests(unittest.TestCase):
                 rc_stacked = VA.main(['--frames', str(p1), str(p2), '--dissolve-mode', 'stacked', '--strict'])
             self.assertEqual(rc_stacked, 0)
 
+            # A captured unstacked mid frame fails; the declared mode alone does not.
+            mid = VA.blend_frames(f1, f2, 0.25, 0.5)
+            pm = VA.save_png(tmp / 'mid.png', mid.width, mid.height, mid.pixels, color_type=2)
             buf_unstacked = io.StringIO()
             with redirect_stdout(buf_unstacked):
-                rc_unstacked = VA.main(['--frames', str(p1), str(p2), '--dissolve-mode', 'unstacked', '--strict'])
+                rc_unstacked = VA.main(
+                    ['--frames', str(p1), str(p2), '--mid-frames', str(pm), '--dissolve-mode', 'unstacked', '--strict']
+                )
             self.assertEqual(rc_unstacked, 1)
 
     def test_cli_css_and_css_root_static_mode(self) -> None:
