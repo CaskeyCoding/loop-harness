@@ -10,7 +10,7 @@ file(s) mapped to your task.
 | `SCHEMA.md`, `templates/BACKLOG.template.md` | Edit item schema, loop protocol, or backlog template | `SCHEMA.md`, `CHANGELOG.md` |
 | `SKILL.md` | Edit the `backlog` init/rescan skill | `SKILL.md`, `SCHEMA.md` |
 | `drain/SKILL.md` | Edit the one-item `drain` skill | `drain/SKILL.md`, `SCHEMA.md` |
-| `scripts/*.py` | Edit stdlib-only repo utilities (`verdict_axioms.py`, `hypercheck.py`, `patch_commute.py`, `causal_bisect.py`, `visual_axioms.py`, `temporal_axioms.py`, `ci_slice.py`) | `scripts/verdict_axioms.py`, `scripts/hypercheck.py`, `scripts/patch_commute.py`, `scripts/causal_bisect.py`, `scripts/visual_axioms.py`, `scripts/temporal_axioms.py`, `scripts/ci_slice.py` |
+| `scripts/*.py` | Edit stdlib-only repo utilities (`verdict_axioms.py`, `hypercheck.py`, `patch_commute.py`, `causal_bisect.py`, `visual_axioms.py` VA-1..VA-7, `temporal_axioms.py` TA-1..TA-5, `ci_slice.py` CS-1..CS-3) | `scripts/verdict_axioms.py`, `scripts/hypercheck.py`, `scripts/patch_commute.py`, `scripts/causal_bisect.py`, `scripts/visual_axioms.py`, `scripts/temporal_axioms.py`, `scripts/ci_slice.py` |
 | `tests/test_*.py` | Add or run unit tests (`python -m pytest -q tests` or `python -m unittest discover -s tests`) | `tests/test_verdict_axioms.py`, `tests/test_visual_axioms.py`, `tests/test_temporal_axioms.py`, `tests/test_ci_slice.py` |
 | `README.md`, `CHANGELOG.md` | Update docs, interactive lab links (including `https://caskeycoding.com/lab/visual-axioms`), or release notes | `README.md`, `CHANGELOG.md` |
 
