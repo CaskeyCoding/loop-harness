@@ -419,20 +419,63 @@ class MeasuredDissolveDipTests(unittest.TestCase):
 
             for mode in ('stacked', 'unstacked'):
                 rc_none, out_none = run('--dissolve-mode', mode)
-                self.assertEqual(rc_none, 0)
+                self.assertEqual(rc_none, 3)
+                self.assertIn('strict: not measured', out_none)
                 self.assertNotIn('[PASS] VA-5', out_none)
                 self.assertIn('[PARTIAL] VA-5', out_none)
                 self.assertIn('mid_dissolve_dip: not measured', out_none)
 
             rc_json, out_json = run('--json')
             payload = json.loads(out_json)
-            self.assertEqual(rc_json, 0)
+            self.assertEqual(rc_json, 3)
+            self.assertFalse(payload['passed'])
+            self.assertFalse(payload['fully_measured'])
+            self.assertEqual(payload['not_measured'], ['VA-5:mid_dissolve_dip'])
+            va5 = next(r for r in payload['results'] if r['axiom'] == 'VA-5')
+            self.assertFalse(va5['passed'])
+            self.assertEqual(va5['violations'], [])
+
+            rc_skip, out_skip = run('--mid-frames', '-')
+            self.assertEqual(rc_skip, 3)
+            self.assertIn('[PARTIAL] VA-5', out_skip)
+
+    def test_strict_exit_codes_for_an_unmeasured_dip(self) -> None:
+        f1, f2 = self._endpoints()
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            a = str(VA.save_png(tmp / 'a.png', f1.width, f1.height, f1.pixels, color_type=2))
+            b = str(VA.save_png(tmp / 'b.png', f2.width, f2.height, f2.pixels, color_type=2))
+            dark_img = self._dark_mid()
+            dark = str(VA.save_png(tmp / 'dark.png', dark_img.width, dark_img.height, dark_img.pixels, color_type=2))
+
+            def run(*extra: str) -> tuple[int, dict]:
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    rc = VA.main(['--frames', a, b, '--json', *extra])
+                return rc, json.loads(buf.getvalue())
+
+            # Strict, dip not measured: exit 3 and no passed=true anywhere it could be read.
+            rc, payload = run('--strict')
+            self.assertEqual(rc, 3)
+            self.assertFalse(payload['passed'])
+
+            # Strict, caller accepts the gap explicitly: exit 0, still flagged.
+            rc, payload = run('--strict', '--allow-unmeasured')
+            self.assertEqual(rc, 0)
+            self.assertTrue(payload['passed'])
             self.assertFalse(payload['fully_measured'])
             self.assertEqual(payload['not_measured'], ['VA-5:mid_dissolve_dip'])
 
-            rc_skip, out_skip = run('--mid-frames', '-')
-            self.assertEqual(rc_skip, 0)
-            self.assertIn('[PARTIAL] VA-5', out_skip)
+            # Not strict: advisory exit 0, as for violations.
+            rc, payload = run()
+            self.assertEqual(rc, 0)
+            self.assertFalse(payload['fully_measured'])
+
+            # A real violation outranks the unmeasured code, with or without the flag.
+            rc, _ = run('--strict', '--mid-frames', dark)
+            self.assertEqual(rc, 1)
+            rc, _ = run('--strict', '--mid-frames', dark, '--allow-unmeasured')
+            self.assertEqual(rc, 1)
 
     def test_benchmark_carries_the_measured_dip_cases(self) -> None:
         report = VA.run_benchmark()
@@ -684,7 +727,15 @@ class BenchmarkAndCLITests(unittest.TestCase):
             buf_stacked = io.StringIO()
             with redirect_stdout(buf_stacked):
                 rc_stacked = VA.main(['--frames', str(p1), str(p2), '--dissolve-mode', 'stacked', '--strict'])
-            self.assertEqual(rc_stacked, 0)
+            # No mid frame: the dip is not measured, so strict does not exit 0.
+            self.assertEqual(rc_stacked, 3)
+
+            buf_allowed = io.StringIO()
+            with redirect_stdout(buf_allowed):
+                rc_allowed = VA.main(
+                    ['--frames', str(p1), str(p2), '--dissolve-mode', 'stacked', '--strict', '--allow-unmeasured']
+                )
+            self.assertEqual(rc_allowed, 0)
 
             # A captured unstacked mid frame fails; the declared mode alone does not.
             mid = VA.blend_frames(f1, f2, 0.25, 0.5)

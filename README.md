@@ -176,9 +176,11 @@ python scripts/visual_axioms.py --frames a.png b.png --mid-frames mid.png --stri
 
 Without `--mid-frames` the dip is not checked: the text output marks VA-5 as
 `[PARTIAL]` with `mid_dissolve_dip: not measured`, and the JSON output sets
-`fully_measured` to false and lists it under `not_measured`. `--strict` exits 1
-on violations only, so a gate that needs the dip must supply the mid frames and
-read `fully_measured`. `--dissolve-mode` is kept as a reference label
+`fully_measured` to false and lists it under `not_measured`. Under `--strict`
+that is not a pass: the exit code is 3 and `passed` is false. Exit codes are 0
+clean, 1 violation, 2 usage error, 3 a check was not measured. A caller that only
+wants VA-6 from `--frames` can add `--allow-unmeasured` to get exit 0; the check
+stays listed under `not_measured`. `--dissolve-mode` is kept as a reference label
 (`modelled_dip_pct` in the metrics) and never decides pass or fail.
 
 ## Interactive workbenches

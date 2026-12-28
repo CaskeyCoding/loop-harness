@@ -8,7 +8,11 @@ benchmark.
 
 VA-5 measures its mid-dissolve brightness dip from a captured mid-dissolve frame
 (`--mid-frames`, or `mid_frames=` in the API). Without one the dip is reported as
-not measured, never as passed. `--dissolve-mode` is a reference label only.
+not measured, never as passed, and `--strict` exits 3 unless `--allow-unmeasured`
+is given. `--dissolve-mode` is a reference label only.
+
+Exit codes: 0 clean, 1 violation under `--strict`, 2 usage error, 3 a check was
+not measured under `--strict`.
 
 Stdlib-only (Python 3.10+). Zero third-party runtime dependencies.
 '''
@@ -2605,7 +2609,18 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         '--strict',
         action='store_true',
-        help='Exit with code 1 if any evaluated axiom fails.',
+        help=(
+            'Exit with code 1 if any evaluated axiom fails, or code 3 if a check '
+            'could not be measured (see --allow-unmeasured).'
+        ),
+    )
+    parser.add_argument(
+        '--allow-unmeasured',
+        action='store_true',
+        help=(
+            'With --strict, accept checks that were not measured (for example VA-5 '
+            'with no --mid-frames) instead of exiting 3. They stay listed in not_measured.'
+        ),
     )
     return parser
 
@@ -2664,23 +2679,39 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     passed = all(r.passed for r in results)
     not_measured = [f'{r.axiom}:{check}' for r in results for check in r.not_measured]
+    # Under --strict an unmeasured check is not a pass: exit 3 and report
+    # passed=false, unless the caller accepts the gap with --allow-unmeasured.
+    strict_unmeasured = bool(args.strict and not_measured and not args.allow_unmeasured)
+    result_dicts = [asdict(r) for r in results]
+    if strict_unmeasured:
+        for res, item in zip(results, result_dicts):
+            if res.not_measured:
+                item['passed'] = False
     payload = {
         'schema_version': SCHEMA_VERSION,
-        # True when no check that ran found a violation. Read it with
-        # `fully_measured`: a check listed in `not_measured` did not pass.
-        'passed': passed,
+        # Without --strict: true when no check that ran found a violation; read
+        # it with `fully_measured`. With --strict it is also false when a check
+        # was not measured and --allow-unmeasured was not given.
+        'passed': passed and not strict_unmeasured,
         'fully_measured': not not_measured,
         'not_measured': not_measured,
-        'results': [asdict(r) for r in results],
+        'results': result_dicts,
     }
 
     if args.as_json:
         print(json.dumps(payload, indent=2))
     else:
         print(_format_results_text(results))
+        if strict_unmeasured:
+            print(
+                f'strict: not measured: {", ".join(not_measured)}. '
+                'Exit 3. Supply the missing input or pass --allow-unmeasured.'
+            )
 
     if args.strict and not passed:
         return 1
+    if strict_unmeasured:
+        return 3
     return 0
 
 
