@@ -3,8 +3,16 @@
 
 Implements seven deterministic visual axioms (VA-1 through VA-7), a pure-stdlib
 8-bit PNG decoder and writer (color types 0, 2, 6; all 5 scanline filters),
-scene JSON, static CSS, and multi-frame sequence evaluators, and a 39-scenario
+scene JSON, static CSS, and multi-frame sequence evaluators, and a 41-scenario
 benchmark.
+
+VA-5 measures its mid-dissolve brightness dip from a captured mid-dissolve frame
+(`--mid-frames`, or `mid_frames=` in the API). Without one the dip is reported as
+not measured, never as passed, and `--strict` exits 3 unless `--allow-unmeasured`
+is given. `--dissolve-mode` is a reference label only.
+
+Exit codes: 0 clean, 1 violation under `--strict`, 2 usage error, 3 a check was
+not measured under `--strict`.
 
 Stdlib-only (Python 3.10+). Zero third-party runtime dependencies.
 '''
@@ -118,6 +126,9 @@ class AxiomResult:
     passed: bool
     violations: tuple[Violation, ...] = ()
     metrics: dict[str, Any] = field(default_factory=dict)
+    # Checks this axiom defines that could not run on the supplied input.
+    # `passed` only covers the checks that did run.
+    not_measured: tuple[str, ...] = ()
 
 
 def _paeth_predictor(a: int, b: int, c: int) -> int:
@@ -801,11 +812,28 @@ def _outer_border_median_luma(luma: list[float], width: int, height: int) -> flo
 def evaluate_va5(
     frames: Sequence[PNGImage],
     *,
+    mid_frames: Sequence[PNGImage | None] | None = None,
     dissolve_mode: str = 'stacked',
     backdrop_jump_threshold: float = VA5_BACKDROP_JUMP_THRESHOLD,
     dissolve_dip_threshold_pct: float = VA5_DISSOLVE_DIP_THRESHOLD_PCT,
 ) -> AxiomResult:
-    '''VA-5: Outer-backdrop median luma jump (> 12.0) and mid-dissolve dip (> 8%).'''
+    '''VA-5: Outer-backdrop median luma jump (> 12.0) and measured mid-dissolve dip (> 8%).
+
+    The backdrop jump is measured between consecutive `frames`.
+
+    The dip is measured only from `mid_frames`: one frame captured midway through
+    each transition (`mid_frames[t]` sits between `frames[t]` and `frames[t + 1]`;
+    use None for a transition with no capture). The dip is how far the mid frame's
+    mean luma falls below the darker of its two endpoints, as a percentage.
+
+    With no mid frame the dip is reported as not measured: `dissolve_dip_pct` is
+    None, `dip_source` is 'not_measured', and the result lists 'mid_dissolve_dip'
+    in `not_measured`. It is never reported as a passing 0%.
+
+    `dissolve_mode` no longer affects the verdict. The value a compositing model
+    predicts for the declared mode is kept as `modelled_dip_pct` for reference.
+    A declaration is not a measurement: only a captured frame can pass or fail.
+    '''
     if dissolve_mode not in ('stacked', 'unstacked'):
         raise ValueError(f'dissolve_mode must be stacked or unstacked, got {dissolve_mode!r}')
     if len(frames) < 2:
@@ -818,6 +846,20 @@ def evaluate_va5(
                 f'frame {idx} size {frame.width}x{frame.height} differs from frame 0 ({w0}x{h0})'
             )
 
+    transition_count = len(frames) - 1
+    mids: list[PNGImage | None] = (
+        [None] * transition_count if mid_frames is None else list(mid_frames)
+    )
+    if len(mids) != transition_count:
+        raise ValueError(
+            f'mid_frames needs one entry per transition ({transition_count}), got {len(mids)}'
+        )
+    for idx, mid in enumerate(mids):
+        if mid is not None and (mid.width != w0 or mid.height != h0):
+            raise ValueError(
+                f'mid frame {idx} size {mid.width}x{mid.height} differs from frame 0 ({w0}x{h0})'
+            )
+
     lumas = [f.to_luma_flat() for f in frames]
     border_medians = [_outer_border_median_luma(lu, w0, h0) for lu in lumas]
     mean_lumas = [sum(lu) / len(lu) for lu in lumas]
@@ -825,27 +867,36 @@ def evaluate_va5(
     violations: list[Violation] = []
     transitions: list[dict[str, Any]] = []
     max_jump = 0.0
-    max_dip_pct = 0.0
+    max_dip_pct: float | None = None
+    measured_count = 0
 
-    for t in range(len(frames) - 1):
+    for t in range(transition_count):
         jump = abs(border_medians[t + 1] - border_medians[t])
         if jump > max_jump:
             max_jump = jump
 
         mu_a = mean_lumas[t]
         mu_b = mean_lumas[t + 1]
-        if dissolve_mode == 'stacked':
-            # Base frame held at opacity 1.0, next frame fades over at alpha = 0.5
-            mid_mean = 0.5 * mu_a + 0.5 * mu_b
-        else:
-            # Independent opacity=0.5 layers composited over black canvas:
-            # C_1 = 0.5 * F_t; C_mid = 0.5 * F_{t+1} + 0.5 * C_1 = 0.25 * F_t + 0.5 * F_{t+1}
-            mid_mean = 0.25 * mu_a + 0.5 * mu_b
-
         ref_min = min(mu_a, mu_b)
-        dip_pct = max(0.0, (ref_min - mid_mean) / max(ref_min, 1e-6) * 100.0)
-        if dip_pct > max_dip_pct:
-            max_dip_pct = dip_pct
+
+        # Reference only. Stacked: base held at opacity 1.0, next frame at alpha 0.5.
+        # Unstacked: two opacity 0.5 layers over a black canvas, 0.25 * A + 0.5 * B.
+        if dissolve_mode == 'stacked':
+            modelled_mid = 0.5 * mu_a + 0.5 * mu_b
+        else:
+            modelled_mid = 0.25 * mu_a + 0.5 * mu_b
+        modelled_dip_pct = max(0.0, (ref_min - modelled_mid) / max(ref_min, 1e-6) * 100.0)
+
+        mid = mids[t]
+        mid_mean: float | None = None
+        dip_pct: float | None = None
+        if mid is not None:
+            mid_luma = mid.to_luma_flat()
+            mid_mean = sum(mid_luma) / len(mid_luma)
+            dip_pct = max(0.0, (ref_min - mid_mean) / max(ref_min, 1e-6) * 100.0)
+            measured_count += 1
+            if max_dip_pct is None or dip_pct > max_dip_pct:
+                max_dip_pct = dip_pct
 
         transitions.append(
             {
@@ -855,8 +906,10 @@ def evaluate_va5(
                 'backdrop_jump': round(jump, 4),
                 'mean_luma_from': round(mu_a, 4),
                 'mean_luma_to': round(mu_b, 4),
-                'midpoint_luma': round(mid_mean, 4),
-                'dissolve_dip_pct': round(dip_pct, 4),
+                'dip_source': 'measured' if mid is not None else 'not_measured',
+                'midpoint_luma': round(mid_mean, 4) if mid_mean is not None else None,
+                'dissolve_dip_pct': round(dip_pct, 4) if dip_pct is not None else None,
+                'modelled_dip_pct': round(modelled_dip_pct, 4),
             }
         )
 
@@ -872,17 +925,24 @@ def evaluate_va5(
                 )
             )
 
-        if dip_pct > dissolve_dip_threshold_pct:
+        if dip_pct is not None and dip_pct > dissolve_dip_threshold_pct:
             violations.append(
                 Violation(
                     axiom='VA-5',
                     kind='mid_dissolve_brightness_dip',
-                    detail=f'frame {t}->{t + 1} ({dissolve_mode}) mid-dissolve brightness dipped {dip_pct:.2f}% (> {dissolve_dip_threshold_pct:.1f}%)',
+                    detail=f'frame {t}->{t + 1} measured mid-dissolve brightness dipped {dip_pct:.2f}% (> {dissolve_dip_threshold_pct:.1f}%)',
                     measured=round(dip_pct, 4),
                     threshold=dissolve_dip_threshold_pct,
                     subject=f'frame_{t}->{t + 1}',
                 )
             )
+
+    if measured_count == transition_count:
+        dip_status = 'measured'
+    elif measured_count == 0:
+        dip_status = 'not_measured'
+    else:
+        dip_status = 'partial'
 
     return AxiomResult(
         axiom='VA-5',
@@ -894,9 +954,12 @@ def evaluate_va5(
             'border_medians': [round(m, 4) for m in border_medians],
             'mean_lumas': [round(m, 4) for m in mean_lumas],
             'max_backdrop_jump': round(max_jump, 4),
-            'max_dissolve_dip_pct': round(max_dip_pct, 4),
+            'dip_status': dip_status,
+            'dip_transitions_measured': measured_count,
+            'max_dissolve_dip_pct': round(max_dip_pct, 4) if max_dip_pct is not None else None,
             'transitions': transitions,
         },
+        not_measured=() if dip_status == 'measured' else ('mid_dissolve_dip',),
     )
 
 
@@ -1663,16 +1726,17 @@ def evaluate_scene(
 def evaluate_frames(
     frames: Sequence[PNGImage],
     *,
+    mid_frames: Sequence[PNGImage | None] | None = None,
     dissolve_mode: str = 'stacked',
 ) -> list[AxiomResult]:
     return [
-        evaluate_va5(frames, dissolve_mode=dissolve_mode),
+        evaluate_va5(frames, mid_frames=mid_frames, dissolve_mode=dissolve_mode),
         evaluate_va6(frames),
     ]
 
 
 # ---------------------------------------------------------------------------
-# Synthetic raster helpers and 39-scenario deterministic benchmark
+# Synthetic raster helpers and 41-scenario deterministic benchmark
 # ---------------------------------------------------------------------------
 
 
@@ -1715,6 +1779,32 @@ def make_synthetic_frame(
         _fill(inner_notch, notch_rgb)
 
     return PNGImage(width=width, height=height, color_type=2, pixels=bytes(buf))
+
+
+def blend_frames(
+    frame_a: PNGImage,
+    frame_b: PNGImage,
+    weight_a: float,
+    weight_b: float,
+) -> PNGImage:
+    '''Per-pixel weight_a * A + weight_b * B over black, as an RGB frame.
+
+    Builds the synthetic mid-dissolve captures the benchmark feeds to VA-5:
+    (0.5, 0.5) is a stacked dissolve at its midpoint, (0.25, 0.5) is two
+    opacity 0.5 layers crossfading over a black canvas.
+    '''
+    if (frame_a.width, frame_a.height) != (frame_b.width, frame_b.height):
+        raise ValueError('blend_frames needs two frames of the same size')
+    buf = bytearray(frame_a.width * frame_a.height * 3)
+    i = 0
+    for y in range(frame_a.height):
+        for x in range(frame_a.width):
+            pa = frame_a.get_rgba(x, y)
+            pb = frame_b.get_rgba(x, y)
+            for c in range(3):
+                buf[i] = max(0, min(255, int(round(weight_a * pa[c] + weight_b * pb[c]))))
+                i += 1
+    return PNGImage(width=frame_a.width, height=frame_a.height, color_type=2, pixels=bytes(buf))
 
 
 def _benchmark_scenarios() -> list[dict[str, Any]]:
@@ -1830,7 +1920,20 @@ def _benchmark_scenarios() -> list[dict[str, Any]]:
             'expected_pass': True,
             'expected_axiom': None,
             'frames': [f_clean_a, f_clean_b],
+            'mid_frames': [blend_frames(f_clean_a, f_clean_b, 0.5, 0.5)],
             'dissolve_mode': 'stacked',
+        }
+    )
+    # Declared unstacked, but the captured mid frame holds its brightness.
+    # The declaration alone must not fail it.
+    scenarios.append(
+        {
+            'name': 'ctrl_12_va5_unstacked_declared_measured_clean',
+            'expected_pass': True,
+            'expected_axiom': None,
+            'frames': [f_clean_a, f_clean_b],
+            'mid_frames': [blend_frames(f_clean_a, f_clean_b, 0.5, 0.5)],
+            'dissolve_mode': 'unstacked',
         }
     )
     f_reg_a = make_synthetic_frame(
@@ -2193,6 +2296,9 @@ def _benchmark_scenarios() -> list[dict[str, Any]]:
             'expected_pass': False,
             'expected_axiom': 'VA-5',
             'frames': [f_clean_a, f_clean_a],
+            # The dip is planted as a captured mid frame (two opacity 0.5
+            # layers over black), not as a declared mode.
+            'mid_frames': [blend_frames(f_clean_a, f_clean_a, 0.25, 0.5)],
             'dissolve_mode': 'unstacked',
         }
     )
@@ -2204,7 +2310,20 @@ def _benchmark_scenarios() -> list[dict[str, Any]]:
             'expected_pass': False,
             'expected_axiom': 'VA-5',
             'frames': [f_mid_a, f_mid_b],
+            'mid_frames': [blend_frames(f_mid_a, f_mid_b, 0.25, 0.5)],
             'dissolve_mode': 'unstacked',
+        }
+    )
+    # Declared stacked, but the captured mid frame dips. Before the dip was
+    # measured, no stacked input could fail this check.
+    scenarios.append(
+        {
+            'name': 'viol_29_va5_stacked_declared_measured_dip',
+            'expected_pass': False,
+            'expected_axiom': 'VA-5',
+            'frames': [f_clean_a, f_clean_b],
+            'mid_frames': [blend_frames(f_clean_a, f_clean_b, 0.25, 0.5)],
+            'dissolve_mode': 'stacked',
         }
     )
 
@@ -2312,7 +2431,7 @@ def _benchmark_scenarios() -> list[dict[str, Any]]:
 
 
 def run_benchmark() -> dict[str, Any]:
-    '''Execute the 39-scenario benchmark (11 clean controls + 28 planted violations).'''
+    '''Execute the 41-scenario benchmark (12 clean controls + 29 planted violations).'''
     t0 = time.perf_counter()
     scenarios = _benchmark_scenarios()
     records: list[dict[str, Any]] = []
@@ -2330,6 +2449,7 @@ def run_benchmark() -> dict[str, Any]:
             results.extend(
                 evaluate_frames(
                     sc['frames'],
+                    mid_frames=sc.get('mid_frames'),
                     dissolve_mode=sc.get('dissolve_mode', 'stacked'),
                 )
             )
@@ -2379,13 +2499,26 @@ def run_benchmark() -> dict[str, Any]:
     }
 
 
+_NOT_MEASURED_HINTS = {
+    'mid_dissolve_dip': 'no mid-dissolve frame for every transition; pass --mid-frames',
+}
+
+
 def _format_results_text(results: Sequence[AxiomResult]) -> str:
     lines: list[str] = []
     for res in results:
-        status = 'PASS' if res.passed else 'FAIL'
+        if not res.passed:
+            status = 'FAIL'
+        elif res.not_measured:
+            # Never print PASS for an axiom with a check that did not run.
+            status = 'PARTIAL'
+        else:
+            status = 'PASS'
         lines.append(f'[{status}] {res.axiom} (violations={len(res.violations)})')
         for v in res.violations:
             lines.append(f'  - {v.kind}: {v.detail}')
+        for check in res.not_measured:
+            lines.append(f'  ~ {check}: not measured ({_NOT_MEASURED_HINTS.get(check, "input not supplied")})')
     return '\n'.join(lines)
 
 
@@ -2444,15 +2577,28 @@ def build_parser() -> argparse.ArgumentParser:
         help='Ordered sequence of PNG frames for VA-5 and VA-6 evaluation.',
     )
     parser.add_argument(
+        '--mid-frames',
+        nargs='+',
+        default=None,
+        help=(
+            'PNG frames captured midway through each transition, one per consecutive '
+            '--frames pair, in order ("-" skips a pair). VA-5 measures the brightness '
+            'dip from these. Without them the dip is reported as not measured.'
+        ),
+    )
+    parser.add_argument(
         '--dissolve-mode',
         choices=('stacked', 'unstacked'),
         default='stacked',
-        help='Compositing model for VA-5 mid-dissolve dip check (default: stacked).',
+        help=(
+            'Declared compositing model. Reference only: it sets modelled_dip_pct in the '
+            'VA-5 metrics and never decides pass or fail (default: stacked).'
+        ),
     )
     parser.add_argument(
         '--benchmark',
         action='store_true',
-        help='Run the 39-scenario deterministic benchmark (11 controls + 28 planted violations).',
+        help='Run the 41-scenario deterministic benchmark (12 controls + 29 planted violations).',
     )
     parser.add_argument(
         '--json',
@@ -2463,7 +2609,18 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         '--strict',
         action='store_true',
-        help='Exit with code 1 if any evaluated axiom fails.',
+        help=(
+            'Exit with code 1 if any evaluated axiom fails, or code 3 if a check '
+            'could not be measured (see --allow-unmeasured).'
+        ),
+    )
+    parser.add_argument(
+        '--allow-unmeasured',
+        action='store_true',
+        help=(
+            'With --strict, accept checks that were not measured (for example VA-5 '
+            'with no --mid-frames) instead of exiting 3. They stay listed in not_measured.'
+        ),
     )
     return parser
 
@@ -2503,24 +2660,58 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
         )
 
+    if args.mid_frames and not args.frames:
+        parser.error('--mid-frames requires --frames')
+
     if args.frames:
         imgs = [load_png(p) for p in args.frames]
-        results.extend(evaluate_frames(imgs, dissolve_mode=args.dissolve_mode))
+        mids = None
+        if args.mid_frames:
+            if len(args.mid_frames) != len(imgs) - 1:
+                parser.error(
+                    f'--mid-frames needs one entry per transition ({len(imgs) - 1}), '
+                    f'got {len(args.mid_frames)}'
+                )
+            mids = [None if p == '-' else load_png(p) for p in args.mid_frames]
+        results.extend(
+            evaluate_frames(imgs, mid_frames=mids, dissolve_mode=args.dissolve_mode)
+        )
 
     passed = all(r.passed for r in results)
+    not_measured = [f'{r.axiom}:{check}' for r in results for check in r.not_measured]
+    # Under --strict an unmeasured check is not a pass: exit 3 and report
+    # passed=false, unless the caller accepts the gap with --allow-unmeasured.
+    strict_unmeasured = bool(args.strict and not_measured and not args.allow_unmeasured)
+    result_dicts = [asdict(r) for r in results]
+    if strict_unmeasured:
+        for res, item in zip(results, result_dicts):
+            if res.not_measured:
+                item['passed'] = False
     payload = {
         'schema_version': SCHEMA_VERSION,
-        'passed': passed,
-        'results': [asdict(r) for r in results],
+        # Without --strict: true when no check that ran found a violation; read
+        # it with `fully_measured`. With --strict it is also false when a check
+        # was not measured and --allow-unmeasured was not given.
+        'passed': passed and not strict_unmeasured,
+        'fully_measured': not not_measured,
+        'not_measured': not_measured,
+        'results': result_dicts,
     }
 
     if args.as_json:
         print(json.dumps(payload, indent=2))
     else:
         print(_format_results_text(results))
+        if strict_unmeasured:
+            print(
+                f'strict: not measured: {", ".join(not_measured)}. '
+                'Exit 3. Supply the missing input or pass --allow-unmeasured.'
+            )
 
     if args.strict and not passed:
         return 1
+    if strict_unmeasured:
+        return 3
     return 0
 
 

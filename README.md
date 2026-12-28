@@ -161,11 +161,27 @@ python scripts/verdict_axioms.py --strict       # fail on unannotated escape hat
 python scripts/hypercheck.py --benchmark        # run the 12-kernel relational hyperproperty benchmark
 python scripts/patch_commute.py --benchmark     # run the 36-pair semantic patch commutativity benchmark
 python scripts/causal_bisect.py --benchmark     # run the 120-DAG counterfactual bisection + Shapley benchmark
-python scripts/visual_axioms.py --benchmark     # run the 39-scenario perceptual, layout, motion, and CSS token benchmark
+python scripts/visual_axioms.py --benchmark     # run the 41-scenario perceptual, layout, motion, and CSS token benchmark
 python scripts/temporal_axioms.py --benchmark   # run the 30-scenario workflow protocol and crash-resume benchmark
 python scripts/ci_slice.py --benchmark          # run the 24-scenario dependency-cone CI slicing benchmark
 python -m unittest discover -s tests            # run unit tests
 ```
+
+`visual_axioms.py` measures the VA-5 brightness dip from a captured frame, not
+from a declared compositing mode. Pass one mid-dissolve PNG per transition:
+
+```text
+python scripts/visual_axioms.py --frames a.png b.png --mid-frames mid.png --strict
+```
+
+Without `--mid-frames` the dip is not checked: the text output marks VA-5 as
+`[PARTIAL]` with `mid_dissolve_dip: not measured`, and the JSON output sets
+`fully_measured` to false and lists it under `not_measured`. Under `--strict`
+that is not a pass: the exit code is 3 and `passed` is false. Exit codes are 0
+clean, 1 violation, 2 usage error, 3 a check was not measured. A caller that only
+wants VA-6 from `--frames` can add `--allow-unmeasured` to get exit 0; the check
+stays listed under `not_measured`. `--dissolve-mode` is kept as a reference label
+(`modelled_dip_pct` in the metrics) and never decides pass or fail.
 
 ## Interactive workbenches
 
