@@ -138,6 +138,8 @@ loop-harness/
   scripts/visual_axioms.py   # stdlib-only perceptual, layout, motion, and CSS token verifier (VA-1..VA-7)
   scripts/temporal_axioms.py # stdlib-only workflow protocol and crash-resume verifier (TA-1..TA-5)
   scripts/ci_slice.py        # stdlib-only dependency-cone CI slicer (CS-1..CS-3)
+  scripts/cache_axioms.py    # stdlib-only prompt-cache prefix stability verifier (CA-1..CA-4)
+  scripts/pareto_evolve.py   # stdlib-only noise-aware Pareto + MAP-Elites evolution engine (PE-1..PE-4)
   tests/test_verdict_axioms.py
   tests/test_hypercheck.py
   tests/test_patch_commute.py
@@ -145,6 +147,8 @@ loop-harness/
   tests/test_visual_axioms.py
   tests/test_temporal_axioms.py
   tests/test_ci_slice.py
+  tests/test_cache_axioms.py
+  tests/test_pareto_evolve.py
   templates/BACKLOG.template.md
   CHANGELOG.md               # schema semver history
 ```
@@ -164,6 +168,8 @@ python scripts/causal_bisect.py --benchmark     # run the 120-DAG counterfactual
 python scripts/visual_axioms.py --benchmark     # run the 41-scenario perceptual, layout, motion, and CSS token benchmark
 python scripts/temporal_axioms.py --benchmark   # run the 30-scenario workflow protocol and crash-resume benchmark
 python scripts/ci_slice.py --benchmark          # run the 24-scenario dependency-cone CI slicing benchmark
+python scripts/cache_axioms.py --benchmark      # run the 28-scenario prompt-cache prefix stability benchmark (CA-1..CA-4)
+python scripts/pareto_evolve.py --benchmark     # run the Pareto + MAP-Elites evolution and mutant benchmark (PE-1..PE-4)
 python -m unittest discover -s tests            # run unit tests
 ```
 
