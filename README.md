@@ -67,6 +67,16 @@ filesystem sandbox.
 
 ## Quickstart
 
+Run any verification CLI directly with `uvx` (zero runtime dependencies, Python 3.11+):
+
+```text
+uvx --from git+https://github.com/CaskeyCoding/loop-harness loop-harness --help
+uvx --from git+https://github.com/CaskeyCoding/loop-harness pareto-evolve --help
+uvx --from git+https://github.com/CaskeyCoding/loop-harness cache-axioms --help
+```
+
+Or drive a `BACKLOG.md` queue with the skills:
+
 ```text
 # 1. Generate a fitted backlog (the "init")
 /backlog            # surveys the repo(s), discovers the profile, writes BACKLOG.md
