@@ -1,5 +1,11 @@
 # loop-harness
 
+[![Release](https://img.shields.io/github/v/release/CaskeyCoding/loop-harness)](https://github.com/CaskeyCoding/loop-harness/releases)
+[![License: MIT](https://img.shields.io/github/license/CaskeyCoding/loop-harness)](LICENSE)
+[![Listed in ToolIndex](https://toolindex.org/badges/loop-harness.svg)](https://toolindex.org/tools/loop-harness/)
+
+**Guides and architecture:** [Loop Harness guide](https://caskeycoding.com/guides/loop-harness) | [SDD platform case study](https://caskeycoding.com/case-studies/sdd-platform) | [Solo Agent Fleet field guide](https://caskeycoding.com/guides/solo-fleet) | [Interactive verification labs](https://caskeycoding.com/lab)
+
 Turn a repo into autonomous, dependency-ordered work an agent loop can drive
 end-to-end. You write (or generate) a `BACKLOG.md`; an agent loop picks the next
 unblocked item, does it, verifies, opens a PR, merges if authorized, updates
@@ -29,10 +35,12 @@ The loop is reliable because of three design choices, all in `SCHEMA.md`:
 
 ## Versions
 
-The current repository release is 1.2.0. The current BACKLOG schema version is
-1.1.1. Release 1.2.0 adds `drain/SKILL.md`; it does not change item fields or
-the loop protocol. Generated files therefore continue to pin schema 1.1.1.
-Read `CHANGELOG.md` for repository history and `SCHEMA.md` for the schema.
+The current repository release is 1.4.0. The current BACKLOG schema version is
+1.1.1. Releases through 1.4.0 add `drain/SKILL.md`, stdlib verification and
+optimization scripts, and zero-dependency `uvx` console packaging; they do
+not change item fields or the loop protocol. Generated files therefore continue
+to pin schema 1.1.1. Read `CHANGELOG.md` for repository history and `SCHEMA.md`
+for the schema.
 
 ## Start small
 
@@ -99,6 +107,8 @@ After reconciling merged PRs, the loop stops when no eligible item remains:
 no `ready` item has all dependencies `done` and `human_gate` other than `true`.
 This includes queues waiting on `draft` items or unmet dependencies. It tells
 you what's left for you.
+
+Star [CaskeyCoding/loop-harness](https://github.com/CaskeyCoding/loop-harness) on GitHub to bookmark the `BACKLOG.md` schema and stdlib verifiers for your next repository.
 
 ## The agent-orchestration pattern
 
@@ -222,8 +232,3 @@ it. Copy `drain/SKILL.md` to `.claude/skills/drain/SKILL.md` the same way.
 Then `/backlog` and `/drain` are available in that scope. In a Git Bash
 shell on Windows, run `/drain` through `claude -p` with `MSYS_NO_PATHCONV=1`
 set, or the shell rewrites the slash command as a path.
-
----
-
-If these scripts catch a bug or simplify your own agent workflow, consider
-starring this repository or following [@CaskeyCoding](https://github.com/CaskeyCoding) on GitHub as new verification tools ship.
