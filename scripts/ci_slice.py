@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
 """ci_slice.py - pure-stdlib static dependency-cone CI slicer (CS-1..CS-3).
 
-Computes a sound reverse-transitive test slice over Python and TypeScript/JS/Next.js
+Computes a reverse-transitive test slice over Python and TypeScript/JS/Next.js
 repositories using only the Python standard library (3.10+).
+
+The slice can miss a test. The source is read without running it, so a module
+name built at run time is invisible. Run the full suite before you merge.
 
 Axioms enforced:
 - CS-1 Global Root Escalation: changes to global build/test/layout/workflow roots

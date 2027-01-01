@@ -1,15 +1,30 @@
 # Changelog
 
-Repository releases and schema versions are related but distinct. Repository
-release 1.2.0 adds the `drain` skill; the schema remains 1.1.1. Generated
-`BACKLOG.md` files pin the schema version, not the repository release.
-Schema changes follow semver.
+Repository releases and schema versions are separate. The schema has been 1.1.1
+since 2026-10-10; releases after that do not change it. Generated `BACKLOG.md`
+files pin the schema version, not the repository release. Schema changes follow
+semver.
 
-## 1.4.1, unreleased
+## 1.4.1, 2027-01-01
 
 - `hypercheck --benchmark` works on Python 3.12 and later. One seeded mutant relied on `sum()` rounding floats in order; Python 3.12 made `sum()` compensate for that, so the mutant survived and the benchmark raised `AdequacyError`. The mutant now adds left to right itself. The test and its thresholds are unchanged.
 - `loop-harness --version` and the package metadata report the release version. Release 1.4.0 reported 1.2.0. The version now has one source, `loop_harness/__init__.py`.
 - CI runs the unit tests on Python 3.11 and 3.14 for every pull request and push to `master`.
+- README opens with the problem, a captured run, one install command and one first run. Claims that could not be checked were removed, and the README states that `ci-slice` can miss a test whose import is built at run time.
+- `SKILL.md` and `ci_slice.py` no longer call the slice sound. Slicing behavior is unchanged.
+- `cache-axioms` CA-4 no longer recognizes one project-specific recall heading and its two block kinds. Use `# Live Recall`, `# Recall Digest`, `live_recall` or `recall_digest` instead.
+- CI actions are pinned to full commit SHAs.
+- Package description, keywords and links match the README.
+
+## 1.4.0, 2026-12-30
+
+- The package installs with `uvx`, `uv tool` or `pip` and has no runtime dependencies. New console commands: `loop-harness`, `pareto-evolve` and `cache-axioms`. `python scripts/<name>.py` still works.
+
+## 1.3.0, 2026-12-30
+
+- Nine standard-library scripts: `verdict_axioms`, `hypercheck`, `patch_commute`, `causal_bisect`, `visual_axioms` (VA-1 to VA-7), `temporal_axioms` (TA-1 to TA-5), `ci_slice` (CS-1 to CS-3), `cache_axioms` (CA-1 to CA-4) and `pareto_evolve` (PE-1 to PE-4).
+- `visual_axioms` measures the VA-5 dissolve dip from a captured mid frame. Without one, `--strict` exits 3.
+- `AGENTS.md` task router and the rules against passing a gate by weakening it.
 
 ## 1.2.0, 2026-10-10
 

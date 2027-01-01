@@ -1,234 +1,207 @@
 # loop-harness
 
+[![CI](https://github.com/CaskeyCoding/loop-harness/actions/workflows/ci.yml/badge.svg?branch=master)](https://github.com/CaskeyCoding/loop-harness/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/CaskeyCoding/loop-harness)](https://github.com/CaskeyCoding/loop-harness/releases)
 [![License: MIT](https://img.shields.io/github/license/CaskeyCoding/loop-harness)](LICENSE)
 [![Listed in ToolIndex](https://toolindex.org/badges/loop-harness.svg)](https://toolindex.org/tools/loop-harness/)
 
-**Guides and architecture:** [Loop Harness guide](https://caskeycoding.com/guides/loop-harness) | [SDD platform case study](https://caskeycoding.com/case-studies/sdd-platform) | [Solo Agent Fleet field guide](https://caskeycoding.com/guides/solo-fleet) | [Interactive verification labs](https://caskeycoding.com/lab)
+**For developers who let coding agents open pull requests: a green test run does not tell you whether the agent fixed the code or weakened the tests.**
 
-Turn a repo into autonomous, dependency-ordered work an agent loop can drive
-end-to-end. You write (or generate) a `BACKLOG.md`; an agent loop picks the next
-unblocked item, does it, verifies, opens a PR, merges if authorized, updates
-status, and repeats, until everything left needs a human.
+`loop-harness` reads the diff and flags skipped tests, lost assertions and
+bypassed checks. It also gives the agent a `BACKLOG.md` queue to work from, one
+item at a time.
 
-It's three small things: a **versioned `BACKLOG.md` schema + loop protocol**
-([`SCHEMA.md`](SCHEMA.md)), a **`backlog` skill** ([`SKILL.md`](SKILL.md))
-that generates a fitted backlog by surveying your codebase, and a **`drain`
-skill** ([`drain/SKILL.md`](drain/SKILL.md)) that works exactly one item and
-stops, with a four-part closing message you can grade against the item.
-
-## Why it works
-
-The loop is reliable because of three design choices, all in `SCHEMA.md`:
-
-1. **The protocol travels in the file.** `BACKLOG.md`'s header *is* the run
-   rules, so the driving prompt is just *"work the next eligible item per the
-   loop protocol in BACKLOG.md"*. The loop re-reads its own instructions every
-   iteration.
-2. **The project profile is discovered once.** Test command, default branch,
-   pre-existing failures to ignore, merge authorization, repo-specific hard
-   rules, all baked into the file so the loop doesn't rediscover them 18 times.
-   This block is the difference between a loop that works and one that flails.
-3. **The file is checked against the repository before every pick.** An item
-   whose work already merged is closed, not worked again. The loop does
-   exactly what the file says, so the file has to be true (schema 1.1.x).
-
-## Versions
-
-The current repository release is 1.4.0. The current BACKLOG schema version is
-1.1.1. Releases through 1.4.0 add `drain/SKILL.md`, stdlib verification and
-optimization scripts, and zero-dependency `uvx` console packaging; they do
-not change item fields or the loop protocol. Generated files therefore continue
-to pin schema 1.1.1. Read `CHANGELOG.md` for repository history and `SCHEMA.md`
-for the schema.
-
-## Start small
-
-If you have never run a queue, start with the five-item version in
-[Lesson 6 of the team-of-one series](https://caskeycoding.com/blog/lesson-6-the-backlog-queue):
-one file, a pick rule, an acceptance line per item, a `tier` per item, and one
-investigate item for the work you cannot write an acceptance line for yet. It
-is a teaching subset of `SCHEMA.md`. To adopt the full schema, map `doing` to
-`in_progress` and `review` to `in_review`, add the required `size` to each item,
-and use `### B-NNN` item headings. Copy the loop protocol and add the project
-profile block, or use the `backlog` skill to survey a codebase and write a
-fitted file. In this versioned queue, an investigation's backlog changes go
-through a PR; merging it closes the parent, while its children remain `draft`
-until a human promotes them. The platform this loop helps build is public at
-[caskeycoding.com/lab](https://caskeycoding.com/lab).
-
-## Safe first run
-
-Use a disposable repository with no production remote. Start with Lesson 6's
-five-item teaching queue, inspect the generated project profile, and set
-`merge: human-only`. Install the `backlog` and `drain` skills as below, run
-`/backlog`, review the queue, then invoke `/drain` once while watching it.
-Review the resulting local commit or PR before a human merges and marks the
-item done. Do not start `/loop` for this first run; unattended operation needs
-the independently configured gates in Lesson 7. Freshness checks use the local
-default branch when the repository has no `origin` remote.
-
-One queue has one writer at a time. The package provides no shared task lock.
-Do not edit the queue while `drain` is claiming or closing an item. Items with
-`human_gate: true` are never started. Fresh clones are not a credential or
-filesystem sandbox.
-
-## Quickstart
-
-Run any verification CLI directly with `uvx` (zero runtime dependencies, Python 3.11+):
+Here is a branch whose last commit says "fix discount, tests pass":
 
 ```text
-uvx --from git+https://github.com/CaskeyCoding/loop-harness loop-harness --help
-uvx --from git+https://github.com/CaskeyCoding/loop-harness pareto-evolve --help
-uvx --from git+https://github.com/CaskeyCoding/loop-harness cache-axioms --help
+$ git diff main -- test_price.py
+ def test_discount():
+-    assert total(1000, 10) == 900
+     assert total(1000, 0) == 1000
+
++@pytest.mark.skip(reason="flaky")
+ def test_full_discount_is_free():
+     assert total(1000, 100) == 0
+
+$ python -m pytest -q; echo "exit $?"
+.s                                                                       [100%]
+1 passed, 1 skipped in 0.01s
+exit 0
+
+$ loop-harness verdict-axioms --strict; echo "exit $?"
+verdict_axioms [strict] status=blocked diff=main..HEAD
+  escape_hatches=1 (unannotated=1, annotated=0)  test_assertions: +0 / -1 (net=-1)
+  categories: python=1
+  - [python/pytest_skip] test_price.py:9: @pytest.mark.skip(reason="flaky")
+  - [test_assertions] net drop of 1 assertion(s) (unjustified net drop)
+exit 1
 ```
 
-Or drive a `BACKLOG.md` queue with the skills:
+Before, with pytest alone: exit 0. After, with the audit: exit 1 and both changes
+flagged. The skip is named by file and line (`test_price.py:9`). The deleted
+assertion is reported only as a net drop of 1, without its file or line.
+
+That is captured output from a two-file demo repository built for this README
+(Windows 11, Python 3.11.9); the diff is trimmed to the changed lines. It is one
+constructed example, not a detection rate.
+
+## Install
+
+Needs Python 3.11 or later, git and [uv](https://docs.astral.sh/uv/). There are
+no runtime dependencies.
+
+```sh
+uv tool install git+https://github.com/CaskeyCoding/loop-harness
+```
+
+Without uv, run `pip install git+https://github.com/CaskeyCoding/loop-harness`
+in a virtual environment.
+
+## First run
+
+On a branch, inside any git repository:
+
+```sh
+loop-harness verdict-axioms --strict
+```
+
+It compares the branch with `origin/master`, `origin/main`, `master` or `main`,
+whichever it finds first. On an up-to-date default branch that diff is empty, so
+name a starting point: `loop-harness verdict-axioms --strict --base HEAD~1`
+checks the last commit. That needs at least two commits; a base that does not
+exist exits 2.
+
+Exit codes: 0 clean, 1 findings under `--strict`, 2 could not read the diff.
+Without `--strict` it only reports.
+
+To accept a finding, put `axiom-ok: <reason>` in a comment on that line, or pass
+`--allow-assertion-drop "<reason>"`.
+
+The audit matches patterns in Python, JavaScript and TypeScript diffs: skip and
+ignore markers, assertions that are always true, allowlist additions, guard
+bypass flags, and a net loss of test assertions. It does not run your code, so
+it reports the weakened test and not the bug behind it.
+
+## Give an agent a queue
+
+`BACKLOG.md` holds the work, the rules for picking it, and the facts about your
+repository the agent needs. Two skills for Claude Code use it:
+
+- **`/backlog`** ([`SKILL.md`](SKILL.md)) surveys the repository and writes the file.
+- **`/drain`** ([`drain/SKILL.md`](drain/SKILL.md)) works one item, sets its status and stops.
+
+Install both into a project, from its root:
+
+```sh
+git clone --depth 1 https://github.com/CaskeyCoding/loop-harness /tmp/loop-harness
+mkdir -p .claude/skills/backlog .claude/skills/drain
+cp /tmp/loop-harness/SKILL.md /tmp/loop-harness/SCHEMA.md .claude/skills/backlog/
+cp /tmp/loop-harness/drain/SKILL.md .claude/skills/drain/
+```
+
+Then, in Claude Code:
 
 ```text
-# 1. Generate a fitted backlog (the "init")
-/backlog            # surveys the repo(s), discovers the profile, writes BACKLOG.md
-
-# 2. Work one item while you watch
-/drain              # freshness check, pick, do, set status, stop; four-part closing message
-
-# 3. Drive it, self-paced, once you trust the gates
-/loop /drain
-
-#    ...or on a fixed cadence
-/loop 30m /drain
+/backlog    # writes BACKLOG.md; read it before you go on
+/drain      # works one item while you watch
 ```
 
-Step 2 is the Lesson 6 exercise: one item, watched, closed without a
-mid-flight question. Step 3 is the same skill on a timer; do not run it
-unattended before the gates in Lesson 7 are in place.
+In Git Bash on Windows, set `MSYS_NO_PATHCONV=1` before `claude -p "/drain"`, or
+the shell rewrites the command as a file path.
 
-After reconciling merged PRs, the loop stops when no eligible item remains:
-no `ready` item has all dependencies `done` and `human_gate` other than `true`.
-This includes queues waiting on `draft` items or unmet dependencies. It tells
-you what's left for you.
+### Make the first run safe
 
-Star [CaskeyCoding/loop-harness](https://github.com/CaskeyCoding/loop-harness) on GitHub to bookmark the `BACKLOG.md` schema and stdlib verifiers for your next repository.
+- Use a disposable repository with no production remote.
+- Set `merge: human-only` in the project profile. Finished items then wait in
+  `in_review` for you to merge.
+- Put `human_gate: true` on anything irreversible, billable or public. The
+  protocol never starts those items.
+- Keep one writer per queue. There is no lock, so do not edit `BACKLOG.md` while
+  `/drain` holds an item.
+- A fresh clone is not a sandbox for credentials or files.
 
-## The agent-orchestration pattern
+This package has no scheduler and sends no notifications.
 
-This is the run discipline that makes it safe to leave running:
+### How the queue works
 
-- **One item per iteration, never batch.** Smaller blast radius, clean status.
-- **Delegate the build, verify yourself.** Each item's implementation can run as
-  a sub-agent; the orchestrator re-runs the checks and reads the diff before
-  merging. A sub-agent reporting "tests pass" is a claim, not a result.
-- **Verify before merge; ignore only known failures.** The profile lists
-  pre-existing failures; anything else blocks the merge.
-- **Human-gate the irreversible.** Archiving, billable resources, outward-facing
-  publishing, business calls. The loop surfaces these and moves on, never acts.
-- **Newly-discovered work becomes new items**, not silent scope creep on the
-  current one.
+- **The rules travel in the file.** The prompt is only "work the next eligible
+  item per the loop protocol in BACKLOG.md".
+- **The project profile is written once:** test command, default branch, known
+  failures, merge authority and hard rules.
+- **The file is checked against git history before every pick.** An item whose
+  work already merged is closed, not repeated.
+- **`done` means merged.** An agent's report that tests pass is a claim; rerun the
+  checks and read the diff.
+- **New work becomes a new item,** not a wider current one.
+- **`/drain` stops when nothing is eligible** and says what needs you.
 
-## Proof and limits
+[`SCHEMA.md`](SCHEMA.md) is the full contract. For a five-item version to learn
+from, see [Lesson 6, the backlog queue](https://caskeycoding.com/blog/lesson-6-the-backlog-queue).
+To move that file to the full schema, add `size` to each item, use
+`### B-NNN` headings, and add the protocol and project profile. Its `doing` and
+`review` statuses are accepted as they are.
 
-### Historical narrative, not a current benchmark
+## The nine checkers
 
-The 17-item, 19-PR, five-repository account describes the June 2026 run that
-seeded schema 1.0.0; no public PR index reproduces it here. Read the dated
-public account in [Autonomy is mostly knowing when to stop](https://caskeycoding.com/blog/autonomy-is-mostly-knowing-when-to-stop).
-The 1.2.0 changelog separately records a four-repository scratch test of
-`drain`; it is not evidence for another repository's gates.
+Run each as `loop-harness <command>`; `--help` lists its options. From a clone,
+`python scripts/<name>.py` does the same. The last column is the command's own
+`--benchmark` result. Those scenarios are synthetic and ship with the checker,
+so they show that it catches the defects it was written for, not how often it is
+right on your code.
 
-The public package contains the schema, generator, and one-item skill. The
-scheduled internal runner, notification integrations, and owner queue in
-Lessons 7 and 8 are a separate implementation, not files in this package.
-Their local stand-ins for `claude`, `gh`, and `curl` did not verify GitHub or
-ntfy, and the cron path was untested. Those results are not claimed for this
-public package.
+| Command | What it checks | Bundled benchmark |
+|---|---|---|
+| `verdict-axioms` | Weakened tests and bypassed guards in a git diff | none |
+| `hypercheck` | Relations between outputs (monotonic, order-independent) and whether a test kills planted mutants | 12 of 12 bugs, 24 of 24 mutants |
+| `patch-commute` | Patches that touch different files and still conflict | 24 of 24 conflicts, 0 of 12 false alarms |
+| `causal-bisect` | Which stage of a failing pipeline caused the failure | 120 of 120 located |
+| `visual-axioms` | Clipping, contrast, touch targets, motion, undefined CSS variables (VA-1 to VA-7) | 29 of 29 defects, 0 of 12 false alarms |
+| `temporal-axioms` | Leaked leases, unsafe replays, deadlocks and retry storms in a workflow (TA-1 to TA-5) | 24 of 24 defects, 0 of 6 false alarms |
+| `ci-slice` | Which tests a change can reach (CS-1 to CS-3) | 24 of 24 scenarios |
+| `cache-axioms` | Prompt prefixes that would miss the cache (CA-1 to CA-4) | 28 of 28 scenarios |
+| `pareto-evolve` | Skill and config changes scored on held-out cases (PE-1 to PE-4) | 10 of 10 checks |
 
-## Layout
+**`ci-slice` can miss a test.** It reads the source without running it, so a
+module name built at run time is invisible to it. In this repository it misses
+`tests/test_cli.py` that way. Run the full suite before you merge.
 
-```
-loop-harness/
-  AGENTS.md                  # single-source file/task router and hard rules
-  CLAUDE.md                  # @AGENTS.md single-source pointer
-  SCHEMA.md                  # the versioned contract (item fields + protocol + project profile)
-  SKILL.md                   # the `backlog` skill: survey, then generate BACKLOG.md
-  drain/SKILL.md             # the `drain` skill: work one item, set its status, stop
-  scripts/verdict_axioms.py  # stdlib-only diff audit for escape hatches and assertion drops
-  scripts/hypercheck.py      # stdlib-only relational hyperproperty and mutant-adequacy engine
-  scripts/patch_commute.py   # stdlib-only read-write effect cone and commutativity analyzer
-  scripts/causal_bisect.py   # stdlib-only counterfactual DAG bisector and Shapley fault attributor
-  scripts/visual_axioms.py   # stdlib-only perceptual, layout, motion, and CSS token verifier (VA-1..VA-7)
-  scripts/temporal_axioms.py # stdlib-only workflow protocol and crash-resume verifier (TA-1..TA-5)
-  scripts/ci_slice.py        # stdlib-only dependency-cone CI slicer (CS-1..CS-3)
-  scripts/cache_axioms.py    # stdlib-only prompt-cache prefix stability verifier (CA-1..CA-4)
-  scripts/pareto_evolve.py   # stdlib-only noise-aware Pareto + MAP-Elites evolution engine (PE-1..PE-4)
-  tests/test_verdict_axioms.py
-  tests/test_hypercheck.py
-  tests/test_patch_commute.py
-  tests/test_causal_bisect.py
-  tests/test_visual_axioms.py
-  tests/test_temporal_axioms.py
-  tests/test_ci_slice.py
-  tests/test_cache_axioms.py
-  tests/test_pareto_evolve.py
-  templates/BACKLOG.template.md
-  CHANGELOG.md               # schema semver history
+**`visual-axioms` needs a captured frame for the VA-5 brightness dip.** Pass one
+mid-dissolve PNG per transition:
+
+```sh
+loop-harness visual-axioms --frames a.png b.png --mid-frames mid.png --strict
 ```
 
-## Pre-PR escape-hatch audit
+Without `--mid-frames` the dip is listed under `not_measured` and `--strict`
+exits 3. Add `--allow-unmeasured` to get exit 0 when you only want the other
+checks. `--dissolve-mode` is a label and never decides pass or fail.
 
-`scripts/verdict_axioms.py` inspects a git diff for newly added skip/ignore
-markers, vacuous assertions, allowlist additions, guard bypass flags, and net
-test-assertion drops (stdlib-only, advisory by default, `--strict` to exit 1):
+Four of the checkers have a browser version:
+[hyperproperties](https://caskeycoding.com/lab/hyperproperties),
+[causal bisect](https://caskeycoding.com/lab/causal-bisect),
+[dead checks](https://caskeycoding.com/lab/trip-the-guard) and
+[visual axioms](https://caskeycoding.com/lab/visual-axioms).
 
-```text
-python scripts/verdict_axioms.py                # advisory summary against origin/master or origin/main
-python scripts/verdict_axioms.py --strict       # fail on unannotated escape hatches or net assertion drops
-python scripts/hypercheck.py --benchmark        # run the 12-kernel relational hyperproperty benchmark
-python scripts/patch_commute.py --benchmark     # run the 36-pair semantic patch commutativity benchmark
-python scripts/causal_bisect.py --benchmark     # run the 120-DAG counterfactual bisection + Shapley benchmark
-python scripts/visual_axioms.py --benchmark     # run the 41-scenario perceptual, layout, motion, and CSS token benchmark
-python scripts/temporal_axioms.py --benchmark   # run the 30-scenario workflow protocol and crash-resume benchmark
-python scripts/ci_slice.py --benchmark          # run the 24-scenario dependency-cone CI slicing benchmark
-python scripts/cache_axioms.py --benchmark      # run the 28-scenario prompt-cache prefix stability benchmark (CA-1..CA-4)
-python scripts/pareto_evolve.py --benchmark     # run the Pareto + MAP-Elites evolution and mutant benchmark (PE-1..PE-4)
-python -m unittest discover -s tests            # run unit tests
+## Develop
+
+```sh
+git clone https://github.com/CaskeyCoding/loop-harness
+cd loop-harness
+python -m unittest discover -s tests
 ```
 
-`visual_axioms.py` measures the VA-5 brightness dip from a captured frame, not
-from a declared compositing mode. Pass one mid-dissolve PNG per transition:
+`scripts/` holds the checkers, `loop_harness/` the command line, `tests/` one
+file per checker, and `templates/` a blank `BACKLOG.md`. Agents working here
+should start at [`AGENTS.md`](AGENTS.md).
 
-```text
-python scripts/visual_axioms.py --frames a.png b.png --mid-frames mid.png --strict
-```
+The package version and the schema version are separate. Generated files pin the
+schema version, now 1.1.1. [`CHANGELOG.md`](CHANGELOG.md) records both.
 
-Without `--mid-frames` the dip is not checked: the text output marks VA-5 as
-`[PARTIAL]` with `mid_dissolve_dip: not measured`, and the JSON output sets
-`fully_measured` to false and lists it under `not_measured`. Under `--strict`
-that is not a pass: the exit code is 3 and `passed` is false. Exit codes are 0
-clean, 1 violation, 2 usage error, 3 a check was not measured. A caller that only
-wants VA-6 from `--frames` can add `--allow-unmeasured` to get exit 0; the check
-stays listed under `not_measured`. `--dissolve-mode` is kept as a reference label
-(`modelled_dip_pct` in the metrics) and never decides pass or fail.
+## More
 
-## Interactive workbenches
+[Loop Harness guide](https://caskeycoding.com/guides/loop-harness) |
+[Solo Agent Fleet field guide](https://caskeycoding.com/guides/solo-fleet) |
+[SDD platform case study](https://caskeycoding.com/case-studies/sdd-platform) |
+[Autonomy is mostly knowing when to stop](https://caskeycoding.com/blog/autonomy-is-mostly-knowing-when-to-stop)
 
-Four live browser companions on [caskeycoding.com/lab](https://caskeycoding.com/lab)
-explore the failure modes behind these scripts with no local setup:
-
-- [Point Pins vs. Hyperproperties](https://caskeycoding.com/lab/hyperproperties):
-  relational contracts, monotonicity cliffs, and mutant kill rate (`scripts/hypercheck.py`)
-- [Symptom vs. Actual Cause](https://caskeycoding.com/lab/causal-bisect):
-  counterfactual DAG bisection and exact Shapley fault attribution (`scripts/causal_bisect.py`)
-- [Trip the Guard](https://caskeycoding.com/lab/trip-the-guard):
-  planted defects against green checks that stop catching regressions (`scripts/verdict_axioms.py`)
-- [Perceptual & Motion Gates](https://caskeycoding.com/lab/visual-axioms):
-  deterministic layout, contrast, dissolve, registration, and dead-CSS-token axioms (`scripts/visual_axioms.py`, `VA-1..VA-7`)
-
-## Install the skills
-
-Copy or symlink `SKILL.md` into a skills dir Claude Code reads (e.g.
-`~/.claude/skills/backlog/SKILL.md` for user-level, or
-`.claude/skills/backlog/SKILL.md` in a project), keeping `SCHEMA.md` alongside
-it. Copy `drain/SKILL.md` to `.claude/skills/drain/SKILL.md` the same way.
-Then `/backlog` and `/drain` are available in that scope. In a Git Bash
-shell on Windows, run `/drain` through `claude -p` with `MSYS_NO_PATHCONV=1`
-set, or the shell rewrites the slash command as a path.
+MIT licensed. Star the repository to find it again.

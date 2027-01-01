@@ -138,6 +138,48 @@ class CacheAxiomControlTests(unittest.TestCase):
         self.assertFalse(before_boundary.passed)
         self.assertEqual(before_boundary.violations[0].kind, "dynamic_before_boundary")
 
+    def test_ca4_recognizes_only_generic_dynamic_markers(self) -> None:
+        """Pin the generic names so a project-specific alias cannot return unnoticed."""
+        headings = ("Live Recall", "Recall Digest", "Turn Context", "Dynamic Context")
+        tags = ("additionalContext", "additional_context", "recall_digest", "live_recall", "dynamic_context")
+        markers = [f"# {h}" for h in headings] + [f"<{t}>" for t in tags] + ["additionalContext: x"]
+        for marker in markers:
+            with self.subTest(marker=marker):
+                res = CA.evaluate_ca4(f"{marker}\nnote\n# System Rules\nBe brief.\n")
+                self.assertEqual([v.kind for v in res.violations], ["dynamic_before_static_anchor"])
+
+        # Exact sets: adding any project-specific marker, heading or block kind fails here.
+        self.assertEqual(
+            CA._TEXT_DYNAMIC_MARKER_RE.pattern,
+            "(?:" + "|".join(f"<{t}>" for t in tags)
+            + r"|\badditionalContext\s*:"
+            + r"|^#{1,3}\s+(?:" + "|".join(headings) + r")\b)",
+        )
+        self.assertEqual(
+            CA.DYNAMIC_KINDS,
+            {
+                "additionalcontext",
+                "additional_context",
+                "recall_digest",
+                "live_recall",
+                "turn_context",
+                "dynamic",
+                "dynamic_tail",
+                "dynamic_context",
+                "ephemeral",
+                "user_turn",
+                "session_state",
+            },
+        )
+
+        # A project-named recall heading or kind gets no special treatment.
+        self.assertTrue(CA.evaluate_ca4("# Acme Notes recall\nnote\n# System Rules\nBe brief.\n").passed)
+        self.assertTrue(
+            CA.evaluate_ca4(
+                [{"id": "a", "kind": "acme_notes_recall"}, {"id": "b", "kind": "system_rules"}]
+            ).passed
+        )
+
 
 class CacheAxiomsBenchmarkAndCLITests(unittest.TestCase):
     def test_benchmark_28_scenarios_100pct_recall_0pct_fp(self) -> None:
