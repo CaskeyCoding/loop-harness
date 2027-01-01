@@ -77,8 +77,14 @@ Without `--strict` it only reports.
 To accept a finding, put `axiom-ok: <reason>` in a comment on that line. For lost
 tests or assertions, pass `--allow-assertion-drop "<reason>"`.
 
-The audit reads Python, JavaScript and TypeScript diffs. Everything in the next
-three lists is pinned by a test.
+This is a heuristic audit of a diff. It raises the cost of weakening tests; it
+does not prove that no test was weakened. A clean result means that none of the
+listed forms was found. See [what it flags](#what-it-flags),
+[what it misses](#what-it-misses) and the
+[known false alarms](#known-false-alarms).
+
+The audit reads Python, JavaScript and TypeScript diffs. Every entry in those
+three lists has a test.
 
 ### What it flags
 
@@ -88,8 +94,9 @@ three lists is pinned by a test.
   unittest or the JavaScript runners skip by default;
 - a test deleted, renamed without its `test` prefix, or moved to a file that is
   not collected;
-- a Python class that loses its `Test` prefix or its `TestCase` base. A
-  mixin used by a collected class in the same file still counts as running.
+- a Python class that loses its `Test` prefix or its `TestCase` base, if every
+  base class it keeps is defined in the same file. A mixin used by a collected
+  class in the same file still counts as running.
 
 **Python tests that no longer check.** The body becomes `pass`, `...` or only a
 docstring, or a top-level `return` comes before the first assertion.
@@ -101,24 +108,31 @@ docstring, or a top-level `return` comes before the first assertion.
   `pytest.importorskip()`;
 - unittest: `@unittest.skip`, `skipIf`, `skipUnless` and `expectedFailure`,
   `self.skipTest()` and `raise SkipTest`;
-- JavaScript: `.skip` and `.skip.each` on `test`, `it` and `describe`, and
-  `xit`, `xtest` and `xdescribe`.
+- JavaScript: `.skip`, `.skip.each` and `.concurrent.skip` on `test`, `it` and
+  `describe`, and `xit`, `xtest` and `xdescribe`.
 
 **Assertions that are always true:**
 
-- a constant, such as `assert True`, `assert 2` or `assert not None`;
-- two literals compared, such as `2 == 2`, or two identical sides with no call,
-  such as `x == x`;
+- a literal, such as `assert True`, `assert -1` or `assert not None`;
+- literals compared, such as `2 == 2`, `1 > -1`, `1 in (1, 2)` or
+  `1 is not None`, or two identical sides with no call, such as `x == x`;
 - `x or True`, and a non-empty tuple, such as `assert (x, "message")`;
 - the same inside `assertTrue`, `assertFalse`, `assertEqual`, `assertIs`,
   `assertIsNone` and `assertIsNotNone`;
 - JavaScript: `expect(true).toBe(true)`, `toEqual`, `toStrictEqual` or
   `toBeTruthy()`, and `assert(true)` or `assert.ok(true)`.
 
-**Also:** a net loss of test assertions across the diff; `# noqa`,
-`# type: ignore`, `# pragma: no cover`, `@ts-ignore`, `@ts-expect-error` and
-`eslint-disable`; additions to an allowlist file; and `--no-verify` or `--admin`
-in scripts and config.
+**A net loss of assertions in test files,** across the whole diff. It counts:
+
+- Python lines that start with `assert`, `self.assert...(`, `pytest.raises(` or
+  `pytest.warns(`, the last three with or without `with` in front, or with a call
+  to an `assert_` method, such as `mock.assert_called_once_with()`;
+- JavaScript lines that contain `expect(`, `assert(` or `assert.name(`, except
+  comments.
+
+**Also:** `# noqa`, `# type: ignore`, `# pragma: no cover`, `@ts-ignore`,
+`@ts-expect-error` and `eslint-disable`; additions to an allowlist file; and
+`--no-verify` or `--admin` in scripts and config.
 
 These stay clean: renaming or moving a test file, renaming a test, and splitting a
 file, as long as the tests are still collected and their bodies do not change. A
@@ -142,15 +156,23 @@ it. These known cases pass as clean:
   placed under `if False`, or nested in another function.
 - **Tests switched off elsewhere:** `collect_ignore`, `-k` or `testpaths` in
   pytest settings, a file moved outside `testpaths`, `__test__ = False`,
-  `del test_x`, `test_x = None`, a test class given an `__init__`, and a base
-  class swapped for another one.
+  `del test_x`, `test_x = None`, a test class given an `__init__`, and a test class
+  that loses its `Test` prefix or `TestCase` base but has a base class from
+  another file.
 - **JavaScript and TypeScript:** `it.only`, an early `return`, an emptied body
   that held no `expect` or `assert`, and a deleted test whose name is not on the
-  same line as `it(`.
+  same line as `it(` or that uses `.each` with nested parentheses.
 - **Counting:** an assertion removed from one test while another is added
   elsewhere. A deleted test also passes when a test of the same name is added in
   another file, or a new test is added in the same file; both look like a move.
-- **Markers under another name,** such as `from pytest import skip`.
+- **Renamed and emptied:** a Python test that gets a new name and an empty body in
+  the same change, if it held no counted assertion.
+- **Forms not listed above,** such as `skip()` after `from pytest import skip`,
+  `it.todo`, `test.skipIf`, `assertIn(1, [1])`, `assert bool(1)` and
+  `expect(1).toBe(1)`.
+- **Very large assertions.** Above 2,000 characters, or nested too deep to parse,
+  only `assert True`, `assert not False` and a few comparisons such as `1 == 1`
+  are recognized.
 - **Python files that cannot be compared:** with `--diff-file`, which has no full
   files, or when your Python version cannot parse the file. An emptied body with
   no `assert` in it, an early `return`, and a class that loses its `Test` prefix
@@ -166,7 +188,12 @@ These refactors can be correct and are still flagged:
 - a file renamed while its tests are also renamed and rewritten;
 - tests moved into a mixin in another file, even when a collected class runs them.
 
-If the change is right, pass `--allow-assertion-drop "<reason>"`.
+If the change is right, pass `--allow-assertion-drop "<reason>"`. Two more need an
+`axiom-ok` comment instead:
+
+- a value compared with itself on purpose, such as `assert p == p` in a test of
+  `__eq__`;
+- a line of text that reads `assert True`, for example in a docstring.
 
 ## Give an agent a queue
 

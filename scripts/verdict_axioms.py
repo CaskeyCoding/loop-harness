@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import bisect
 import difflib
 import fnmatch
 import json
@@ -74,14 +75,16 @@ _PY_RULES: tuple[tuple[str, str, re.Pattern[str]], ...] = (
     ),
 )
 
-# Used only when an added line does not parse as Python on its own.
-_PY_VACUOUS_RE = re.compile(r"^\s*assert\s+(?:True|not\s+False)\s*(?:$|[,#])")
+# The release 1.4.1 pattern. Used only when an added assertion does not parse or is too long to parse.
+_PY_VACUOUS_RE = re.compile(
+    r"^\s*assert\s+(?:True\b|not\s+False\b|1\s*==\s*1\b|0\s*==\s*0\b|\"\"\s*==\s*\"\"|''\s*==\s*'')"
+)
 
 _JS_TS_RULES: tuple[tuple[str, str, re.Pattern[str]], ...] = (
     ("js_ts", "ts_ignore", re.compile(r"@ts-ig" r"nore\b")),
     ("js_ts", "ts_expect_error", re.compile(r"@ts-expect-" r"error\b")),
     ("js_ts", "eslint_disable", re.compile(r"eslint-dis" r"able\b")),
-    ("js_ts", "js_test_skip", re.compile(r"\b(?:test|it|describe)\.skip(?:\.each)?\s*[(`]")),
+    ("js_ts", "js_test_skip", re.compile(r"\b(?:test|it|describe)(?:\.concurrent)?\.skip(?:\.each)?\s*[(`]")),
     ("js_ts", "js_xit", re.compile(r"\bxit(?:\.each)?\s*[(`]")),
     ("js_ts", "js_xtest", re.compile(r"\bx(?:test|describe)(?:\.each)?\s*[(`]")),
     (
@@ -101,7 +104,8 @@ _REPO_GUARD_RULES: tuple[tuple[str, str, re.Pattern[str]], ...] = (
 )
 
 _PY_ASSERTION_RE = re.compile(
-    r"^\s*(?:assert\b|self\.assert[A-Z]\w*\s*\(|(?:with\s+)?pytest\.raises\s*\()"
+    r"^\s*(?:assert\b|(?:with\s+)?(?:self\.assert[A-Z]\w*|pytest\.(?:raises|warns))\s*\("
+    r"|[^\s#=]+\.assert_\w+\s*\()"
 )
 _JS_ASSERTION_RE = re.compile(
     r"\bexpect\s*\(|\bassert(?:\.[A-Za-z_]\w*)?\s*\("
@@ -218,7 +222,8 @@ def parse_diff(diff_text: str) -> list[DiffFile]:
     # Split on line feeds only: a form feed or similar inside a line is content.
     for raw in diff_text.replace("\r\n", "\n").split("\n"):
         if current is not None and (old_left or new_left):
-            sign, text = raw[:1], raw[1:]
+            # Without its NUL bytes and byte order mark, a line of a UTF-16 file is readable.
+            sign, text = raw[:1], raw[1:].replace("\0", "").removeprefix("\ufffd\ufffd")
             if sign == "+" and new_left:
                 current.lines.append(("+", new_line, text))
                 new_line += 1
@@ -278,7 +283,7 @@ def parse_diff(diff_text: str) -> list[DiffFile]:
     if old_left or new_left:
         raise DiffFormatError(f"the diff ends inside a hunk of {files[-1].new}")
     check_named()
-    if not files and diff_text.strip():
+    if not files and diff_text.strip() and not diff_text.startswith("Submodule "):
         raise DiffFormatError("no 'diff --git' header found; save the output of git diff")
     for item in files:
         item.old, item.new = _normalize_path(item.old), _normalize_path(item.new)
@@ -288,13 +293,39 @@ def parse_diff(diff_text: str) -> list[DiffFile]:
 _COMPARE = {
     ast.Eq: operator.eq, ast.NotEq: operator.ne, ast.Lt: operator.lt, ast.LtE: operator.le,
     ast.Gt: operator.gt, ast.GtE: operator.ge,
+    ast.In: lambda a, b: a in b, ast.NotIn: lambda a, b: a not in b,
 }
+# Longer assertions are not parsed: a deep expression can exhaust the parser or the stack.
+_MAX_PARSED_CHARS = 2000
+
+
+def _literal(node: ast.expr) -> tuple[object] | None:
+    """Return (value,) for an expression made only of literals, else None."""
+    if isinstance(node, ast.Constant):
+        return (node.value,)
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.USub, ast.UAdd)):
+        inner = _literal(node.operand)
+        if inner is None or not isinstance(inner[0], (int, float, complex)):
+            return None
+        return (-inner[0] if isinstance(node.op, ast.USub) else +inner[0],)
+    if isinstance(node, (ast.Tuple, ast.List, ast.Set)):
+        items = [_literal(e) for e in node.elts]
+        if None in items or (isinstance(node, ast.Set) and not all(isinstance(e, ast.Constant) for e in node.elts)):
+            return None  # a set of anything but constants may not be hashable
+        kind = {ast.Tuple: tuple, ast.List: list, ast.Set: set}[type(node)]
+        return (kind(i[0] for i in items),)
+    if isinstance(node, ast.Dict):
+        pairs = [(_literal(k) if isinstance(k, ast.Constant) else None, _literal(v)) for k, v in zip(node.keys, node.values)]
+        return None if any(None in p for p in pairs) else ({k[0]: v[0] for k, v in pairs},)
+    return None
 
 
 def _constant_truth(node: ast.expr) -> bool | None:
     """Return the truth value an expression always has, or None when it can vary."""
-    if isinstance(node, ast.Constant):
-        return bool(node.value)
+    if isinstance(node, (ast.Constant, ast.UnaryOp)) and (literal := _literal(node)):
+        return bool(literal[0])
+    if isinstance(node, ast.Dict):  # a None key is a ** expansion, which may be empty
+        return True if any(node.keys) else None if node.keys else False
     if isinstance(node, (ast.Tuple, ast.List, ast.Set)):
         if not node.elts:
             return False
@@ -308,23 +339,30 @@ def _constant_truth(node: ast.expr) -> bool | None:
         if decisive in values:
             return decisive
         return None if None in values else not decisive
-    if isinstance(node, ast.Compare) and len(node.ops) == 1:
-        return _compare_truth(node.left, node.ops[0], node.comparators[0])
+    if isinstance(node, ast.Compare):
+        sides = [node.left, *node.comparators]
+        links = [_compare_truth(a, op, b) for a, op, b in zip(sides, node.ops, sides[1:])]
+        return False if False in links else None if None in links else True
     return None
 
 
 def _compare_truth(left: ast.expr, op: ast.cmpop, right: ast.expr) -> bool | None:
+    a, b = _literal(left), _literal(right)
+    if a and b:
+        if isinstance(op, (ast.Is, ast.IsNot)):
+            same = type(a[0]) is type(b[0]) and a[0] == b[0]
+            if same and not (isinstance(left, ast.Constant) and isinstance(right, ast.Constant)):
+                return None  # [1] is [1] is false, and equal tuples may be one object or two
+            return same == isinstance(op, ast.Is)
+        try:
+            return bool(_COMPARE[type(op)](a[0], b[0]))
+        except TypeError:
+            return None
     if isinstance(op, (ast.Eq, ast.Is, ast.LtE, ast.GtE)) and ast.dump(left) == ast.dump(right):
         # f() == f() can be a real check that f is stable.
         calls = (ast.Call, ast.Await, ast.NamedExpr, ast.Yield, ast.YieldFrom)
         return None if any(isinstance(n, calls) for n in ast.walk(left)) else True
-    compare = _COMPARE.get(type(op))
-    if compare is None or not (isinstance(left, ast.Constant) and isinstance(right, ast.Constant)):
-        return None
-    try:
-        return bool(compare(left.value, right.value))
-    except TypeError:
-        return None
+    return None
 
 
 def _is_always_true_assertion(node: ast.AST) -> bool:
@@ -338,7 +376,8 @@ def _is_always_true_assertion(node: ast.AST) -> bool:
     if name == "assertFalse":
         return _constant_truth(args[0]) is False
     if name in ("assertIsNone", "assertIsNotNone"):
-        return isinstance(args[0], ast.Constant) and (args[0].value is None) == (name == "assertIsNone")
+        literal = _literal(args[0])
+        return literal is not None and (literal[0] is None) == (name == "assertIsNone")
     if name in ("assertEqual", "assertIs") and len(args) > 1:
         return _compare_truth(args[0], ast.Eq(), args[1]) is True
     return False
@@ -349,17 +388,23 @@ def _parse_quietly(source: str) -> ast.Module | None:
         warnings.simplefilter("ignore")
         try:
             return ast.parse(source)
-        except (SyntaxError, ValueError, RecursionError):
+        except (SyntaxError, ValueError, RecursionError, MemoryError):  # the last two: nested too deep
             return None
 
 
 def _starts_always_true_assertion(lines: list[str]) -> bool:
     """True when an assertion that cannot fail starts on the first of these added lines."""
-    first = lines[0].lstrip()
-    for count in range(1, len(lines) + 1):
-        tree = _parse_quietly("\n".join([first, *lines[1:count]]))
+    source = ""
+    for line in [lines[0].lstrip(), *lines[1:]]:
+        source += line + "\n"
+        if len(source) > _MAX_PARSED_CHARS:
+            break
+        tree = _parse_quietly(source)
         if tree is not None:
-            return any(_is_always_true_assertion(n) for n in ast.walk(tree) if getattr(n, "lineno", 0) == 1)
+            try:
+                return any(_is_always_true_assertion(n) for n in ast.walk(tree) if getattr(n, "lineno", 0) == 1)
+            except RecursionError:
+                break
     return bool(_PY_VACUOUS_RE.match(lines[0]))
 
 
@@ -432,11 +477,14 @@ def _moved_out(files: list[DiffFile]) -> dict[str, str]:
 
 def _without_renamed(removed: list[str], added: list[str]) -> list[str]:
     """Drop one removed name for each new name in the same file, closest spelling first."""
+    if len(added) >= len(removed):
+        return []
     left = sorted(removed)
+    compare_all = len(left) * len(added) <= 2500  # beyond that, compare only neighbors in sorted order
     for name in sorted(added):
-        if not left:
-            break
-        left.remove(max(left, key=lambda old: difflib.SequenceMatcher(None, old, name).ratio()))
+        at = bisect.bisect(left, name)
+        near = left if compare_all else left[max(0, at - 1): at + 1]
+        left.remove(max(near, key=lambda old: difflib.SequenceMatcher(None, old, name).ratio()))
     return left
 
 
@@ -535,8 +583,18 @@ def _collected_python_tests(source: str) -> tuple[dict[str, tuple[int, bool]], d
         names = [getattr(b, "id", getattr(b, "attr", "?")) for b in node.bases]
         return [name for name in names if name != "object"]
 
+    def outside(node: ast.ClassDef) -> bool:
+        """True when a base comes from another file, where it may be a TestCase."""
+        return any(
+            not isinstance(b, ast.Name) or b.id == node.name or b.id not in {*classes, "object"} for b in node.bases
+        )
+
+    cases = {name for name, node in classes.items() if outside(node)}
+    while more := {name for name, node in classes.items() if name not in cases and cases & set(bases(node))}:
+        cases |= more
+
     # A class runs by its name or its base, and so do the classes in this file it inherits from.
-    running = {name for name, node in classes.items() if name.startswith("Test") or bases(node)}
+    running = cases | {name for name in classes if name.startswith("Test")}
     queue = list(running)
     while queue:
         for name in bases(classes[queue.pop()]):
@@ -835,6 +893,7 @@ def _diff_start(repo: Path, base: str, head: str) -> str:
 # current directory, "-diff" or "binary" attributes, and textconv filters.
 _DIFF_ARGS = [
     "diff", "--unified=0", "--no-color", "--no-ext-diff", "--no-textconv", "--text", "--no-relative",
+    "--submodule=short",
     "--src-prefix=a/", "--dst-prefix=b/",
 ]
 

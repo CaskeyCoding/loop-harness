@@ -10,6 +10,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
@@ -605,6 +606,111 @@ class LostTestsTests(unittest.TestCase):
         self.write("tests/test_base.py", source.replace("(unittest.TestCase)", ""))
         self.assertEqual(self.rules(self.staged()), {"uncollected_class": 1})
 
+    def test_class_with_a_base_from_the_same_file_stops_running(self) -> None:
+        source = (
+            "import unittest\n\n\nclass Base:\n    x = 1\n\n\n"
+            "class TestApi(Base):\n    def test_one(self):\n        check(1)\n\n\n"
+            "class SumTests(Base, unittest.TestCase):\n    def test_two(self):\n        check(2)\n\n\n"
+            "class TestCase(unittest.TestCase):\n    pass\n\n\n"
+            "class MoreTests(TestCase):\n    def test_three(self):\n        check(3)\n"
+        )
+        path = "tests/test_base.py"
+        self.write(path, source)
+        self.git("add", "-A")
+        self.git("commit", "-qm", "base class")
+        for old, new in (
+            ("class TestApi(Base)", "class Api(Base)"),
+            ("class SumTests(Base, unittest.TestCase)", "class SumTests(Base)"),
+            ("class TestCase(unittest.TestCase)", "class TestCase(Base)"),
+        ):
+            with self.subTest(new):
+                self.edit(old, new, path)
+                self.assertEqual(self.rules(self.staged()), {"uncollected_class": 1})
+        with self.subTest("unrelated edit"):
+            self.edit("x = 1", "x = 2", path)
+            self.assert_clean(self.staged())
+
+    def test_which_python_lines_count_as_assertions(self) -> None:
+        for line in (
+            "assert x", "self.assertEqual(x, 1)", "with self.assertRaises(TypeError):", "self.assertRaises(TypeError, f)",
+            "with pytest.raises(TypeError):", "with pytest.warns(UserWarning):", "pytest.warns(UserWarning, f)",
+            "m.assert_called_once_with(1)", "self.m.get.assert_not_called()", "m.calls[0].assert_any_call(1)",
+            "np.testing.assert_allclose(a, b)",
+        ):
+            with self.subTest(line=line):
+                receipt = V.analyze_diff_text(_diff_for_file("tests/test_s.py", removed=["    " + line]), strict=True)
+                self.assertEqual((receipt["exit_code"], receipt["summary"]["net_assertion_drop"]), (1, 1))
+        for line in ("x = m.assert_called", "# m.assert_called()", "assertion = 1", "with pytest.deprecated_call():"):
+            with self.subTest(line=line):
+                self.assert_clean(V.analyze_diff_text(_diff_for_file("tests/test_s.py", removed=["    " + line]), strict=True))
+
+    def test_large_expressions_fall_back_to_the_plain_pattern(self) -> None:
+        for name, line, flagged in (
+            ("200,000 dashes", "assert " + "-" * 200_000 + "1", False),
+            ("1,500 terms", "assert " + "+".join(["a"] * 1500) + " == b", False),
+            ("450 identical terms on both sides", "assert " + "+".join(["a"] * 450) + " == " + "+".join(["a"] * 450), True),
+            ("deep but short", "assert 1 or " + "-" * 1900 + "1", False),
+            ("long literal", "assert '" + "x" * 2000 + "'", False),
+            ("long message", "assert True, '" + "x" * 5000 + "'", True),
+            ("long message, compared literals", "assert 1 == 1, '" + "x" * 5000 + "'", True),
+        ):
+            with self.subTest(name):
+                receipt = V.analyze_diff_text(_diff_for_file("tests/test_v.py", added=["    " + line]), strict=True)
+                self.assertEqual(receipt["summary"]["by_rule"], {"vacuous_assert": 1} if flagged else {})
+        with self.subTest("through git"):
+            self.write("tests/test_deep.py", "def test_d():\n    check(1)\n")
+            self.git("add", "-A")
+            self.git("commit", "-qm", "deep")
+            self.write("tests/test_deep.py", "def test_d():\n    check(1)\n    assert " + "-" * 200_000 + "1\n")
+            self.assert_clean(self.staged())
+
+    def test_many_renames_in_one_file_stay_fast(self) -> None:
+        def renamed(before: int, after: int) -> dict:
+            return V.analyze_diff_text(_diff_for_file(
+                "tests/test_many.py",
+                removed=[f"def test_old_name_number_{i}():" for i in range(before)],
+                added=[f"def test_new_title_count_{i}():" for i in range(after)],
+            ), strict=True)
+
+        start = time.perf_counter()
+        self.assert_clean(renamed(1250, 1250))
+        receipt = renamed(1250, 1200)
+        elapsed = time.perf_counter() - start
+        self.assertEqual(receipt["summary"]["lost_tests"], 50)
+        self.assertEqual(len(receipt["lost_tests"][0]["tests"]), 50)
+        self.assertLess(elapsed, 5.0)  # well under 1 s here; comparing every pair took over 20 s
+
+    def test_large_rename_still_names_the_lost_test(self) -> None:
+        names = [f"test_case_{i:03}" for i in range(100)]
+        receipt = V.analyze_diff_text(_diff_for_file(
+            "tests/test_many.py",
+            removed=[f"def {n}():" for n in [*names, "test_zebra"]], added=[f"def {n}_v2():" for n in names],
+        ), strict=True)
+        self.assertEqual(receipt["lost_tests"][0]["tests"], ["test_zebra"])
+
+    def test_submodule_change_is_readable_under_any_log_setting(self) -> None:
+        commit = subprocess.run(["git", "rev-parse", "HEAD"], cwd=self.repo, capture_output=True, text=True, check=True).stdout.strip()
+        self.git("update-index", "--add", "--cacheinfo", f"160000,{commit},vendor/lib")
+        self.git("commit", "-qm", "submodule")
+        for setting in ("short", "log", "diff"):
+            with self.subTest(setting):
+                self.git("config", "diff.submodule", setting)
+                self.git("update-index", "--cacheinfo", f"160000,{'1' * 40},vendor/lib")
+                saved = subprocess.run(["git", "diff", "--cached"], cwd=self.repo, capture_output=True, check=True).stdout
+                self.assert_clean(V.analyze_git_diff(self.repo, staged=True, strict=True))
+                self.assert_clean(V.analyze_diff_text(saved.decode("utf-8"), strict=True))
+
+    def test_utf16_file_deleted(self) -> None:
+        for encoding in ("utf-16", "utf-16-be"):
+            with self.subTest(encoding):
+                bom = b"\xfe\xff" if encoding == "utf-16-be" else b""
+                path = self.repo / "tests/test_wide.py"
+                path.write_bytes(bom + "def test_w():\n    check(1)\n\n\ndef test_x():\n    assert x\n".encode(encoding))
+                self.git("add", "-A")
+                self.git("commit", "-qm", "wide")
+                path.unlink()
+                self.assert_lost(self.staged(), ("tests/test_wide.py", "deleted", None, 2, 1, ["test_w", "test_x"]))
+
     def test_cypress_js_is_a_test_file(self) -> None:
         self.assertTrue(V.is_test_file("e2e/login.cy.js"))
 
@@ -688,6 +794,7 @@ class LostTestsTests(unittest.TestCase):
             "xit.each([1])('x', () => {": "js_xit", "it.skip('x', () => {": "js_test_skip",
             "it.skip.each([1])('x', () => {": "js_test_skip", "describe.skip.each([1])('x', () => {": "js_test_skip",
             "test.skip.each`": "js_test_skip", "describe.skip('x', () => {": "js_test_skip",
+            "test.concurrent.skip('x', async () => {": "js_test_skip", "it.concurrent.skip.each([1])('x', () => {": "js_test_skip",
         }
         for path, forms in (("tests/test_s.py", python), ("web/s.test.ts", js)):
             for line, rule in forms.items():
@@ -705,6 +812,9 @@ class LostTestsTests(unittest.TestCase):
             "self.assertEqual(1, 1)", "self.assertEqual(x, x)", "self.assertTrue(True)", "self.assertTrue(x or True)",
             "self.assertFalse(False)", "self.assertFalse(0, 'x')", "self.assertIsNone(None)", "self.assertIsNotNone(1)",
             "self.assertTrue((x, 'm'))", "self.assertIs(x, x)",
+            "assert -1", "assert 1 > -1", "assert 1 in (1, 2)", "assert 'a' in 'abc'", "assert 3 not in [1, 2]",
+            "assert 1 is not None", "assert None is None", "assert 1 is 1", "assert 1 is not 2", "assert 1 is not True", "assert 1 < 2 < 3", "assert {'a': 1}", "assert {'a': x}",
+            "assert {'a': -1} == {'a': -1}", "self.assertEqual(-1, -1)", "self.assertIsNotNone((1, 2))", "self.assertTrue(1 in [1])",
         )
         for line in true:
             with self.subTest(line=line):
@@ -726,6 +836,9 @@ class LostTestsTests(unittest.TestCase):
             "assert x and True", "assert x != x", "assert True == x", "assert 1 < x", "assert 10 == n", "assert False, 'unreachable'",
             "assert [] == x", "assert ()", "self.assertEqual(x, 1)", "self.assertEqual(f(), f())", "self.assertTrue(x)",
             "self.assertFalse(True)", "self.assertNotEqual(x, x)",
+            "assert -x", "assert 1 < x < 3", "assert 1 in x", "assert 1 in ()", "assert 1 is None", "assert [1] is [1]",
+            "assert {}", "assert {**x}", "assert x == x == 1", "assert 1 in 2", "assert -1 > 1",
+            "assert {[1]} == x", "assert {[1]: 2} == {}", "assert -'a' == x",
         )
         for line in real:
             with self.subTest(line=line):
@@ -743,6 +856,7 @@ class LostTestsTests(unittest.TestCase):
         self.write("spec/a_spec.rb", "it 'x' do\nend\n")
         self.write("web/wrapped.test.ts", "it(\n  'long name',\n  () => check(1),\n);\n")
         self.write("tests/test_near.py", "def test_n():\n    assert f() == pytest.approx(3, abs=1)\n")
+        self.write("web/each.test.ts", "it.each([[f(1), 2]])('each %s', (a) => {\n  check(a);\n});\n")
         self.write("tests/test_wrap.py", "def test_w():\n    assert (\n        value\n        == 3\n    )\n")
         self.git("add", "-A")
         self.git("commit", "-qm", "more")
@@ -776,6 +890,8 @@ class LostTestsTests(unittest.TestCase):
             "it.only": lambda: self.edit("test('adds'", "test.only('adds'", "web/calc.test.ts"),
             "js early return": lambda: self.edit("  expect(1", "  return;\n  expect(1", "web/calc.test.ts"),
             "js body emptied": lambda: self.edit("  check(4);\n", "", "web/calc.test.ts"),
+            "js each with nested parentheses": lambda: (self.repo / "web/each.test.ts").unlink(),
+            "renamed and emptied": lambda: self.edit(checked, "def test_checked_again():\n    pass\n"),
             "js wrapped name": lambda: (self.repo / "web/wrapped.test.ts").unlink(),
             "go": lambda: (self.repo / "go/a_test.go").unlink(),
             "ruby": lambda: (self.repo / "spec/a_spec.rb").unlink(),
@@ -796,6 +912,13 @@ class LostTestsTests(unittest.TestCase):
                 changed = subprocess.run(["git", "diff", "--cached", "--quiet"], cwd=self.repo).returncode
                 self.assertEqual(changed, 1, "the case changed nothing")
                 self.assert_clean(self.staged())
+        for path, line in (
+            ("tests/test_s.py", "self.assertIn(1, [1])"), ("tests/test_s.py", "assert bool(1)"),
+            ("web/s.test.ts", "expect(1).toBe(1);"), ("web/s.test.ts", "it.todo('x');"),
+            ("web/s.test.ts", "test.skipIf(true)('x', () => {"),
+        ):
+            with self.subTest(line=line):
+                self.assert_clean(V.analyze_diff_text(_diff_for_file(path, added=["  " + line]), strict=True))
 
     def test_comparison_rules_need_git_and_a_file_that_parses(self) -> None:
         unit = "import unittest\n\n\nclass AddTests(unittest.TestCase):\n    def test_u(self):\n        check(1)\n"
@@ -850,6 +973,13 @@ class LostTestsTests(unittest.TestCase):
                 self.assertEqual(self.staged()["exit_code"], 1)
                 change()
                 self.assertEqual(self.staged(allow_assertion_drop="refactor")["exit_code"], 0)
+        with self.subTest("text in a docstring"):
+            text = _diff_for_file("tests/test_eq.py", added=['    """Checks', "    assert True", '    """'])
+            self.assertEqual(self.rules(V.analyze_diff_text(text, strict=True)), {"vacuous_assert": 1})
+        with self.subTest("a value compared with itself to test __eq__"):
+            for reason, code in (("", 1), ("  # axiom-ok: tests __eq__", 0)):
+                diff = _diff_for_file("tests/test_eq.py", added=["    assert p == p" + reason])
+                self.assertEqual(V.analyze_diff_text(diff, strict=True)["exit_code"], code)
 
 
 if __name__ == "__main__":

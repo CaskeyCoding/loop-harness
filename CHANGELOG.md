@@ -7,16 +7,16 @@ semver.
 
 ## 1.4.2, 2027-01-01
 
-`verdict-axioms --strict` reported clean when a whole test file was deleted. This release fixes that and related cases. A branch that passed 1.4.1 can fail 1.4.2. The README lists what is flagged and what is still missed.
+`verdict-axioms --strict` reported clean when a whole test file was deleted. This release fixes that and related cases. A branch that passed 1.4.1 can fail 1.4.2. The audit is a heuristic: the README lists what is flagged, what is still missed and the known false alarms.
 
 - Lost tests are flagged, with the file and the test names: a test file deleted, emptied, or moved to where a runner does not look by default; and a test deleted, renamed without its `test` prefix, or moved to a file that is not collected. Plain renames, moves and file splits stay clean while the tests are still collected. Some correct refactors are flagged, such as merging two tests; the README lists them.
 - New Python findings: `hollow_test`, a test with an empty body or a top-level `return` before its first assertion; and `uncollected_class`, tests whose class is no longer collected. Both compare the two versions of the file, so they need git and do not run with `--diff-file`.
-- More skip markers: the unittest decorators, `self.skipTest()`, `raise SkipTest`, `pytest.xfail()`, `pytest.importorskip()`, `mark.skip` without the `pytest.` prefix, `xtest`, `xdescribe` and `.skip.each`.
-- `vacuous_assert` reads the assertion as Python instead of matching text. It covers any constant, compared literals, identical sides, `x or True`, non-empty tuples and the unittest methods, plus `expect(true).toBe(true)` and similar. `assert True == x` is no longer flagged.
+- More skip markers: the unittest decorators, `self.skipTest()`, `raise SkipTest`, `pytest.xfail()`, `pytest.importorskip()`, `mark.skip` without the `pytest.` prefix, `xtest`, `xdescribe`, `.skip.each` and `.concurrent.skip`.
+- `vacuous_assert` reads the assertion as Python instead of matching text. It covers literals, compared literals, identical sides, `x or True`, non-empty tuples and the unittest methods, plus `expect(true).toBe(true)` and similar. `assert True == x` is no longer flagged. Assertions above 2,000 characters, or nested too deep to parse, are matched with the 1.4.1 pattern.
 - Git settings and attributes no longer hide files: `diff.noprefix`, `diff.mnemonicPrefix`, `diff.relative`, `textconv`, and `-diff` or `binary` in `.gitattributes`. A test file shown only as binary is flagged.
 - The diff parser counts hunk lines, so file content cannot be mistaken for a header. It reads diffs without prefixes, UTF-16 files, form feeds, and unusual file names. `--diff-file` exits 2 on input it cannot read in full; before, such input was reported clean.
 - Paths that start with a dot keep it, so guard bypasses in `.husky/` are seen.
-- A net assertion drop names the files.
+- The net assertion count includes `with self.assertRaises`, `pytest.warns` and `assert_` methods such as `mock.assert_called_once_with()`. A net drop names the files.
 - Cypress `.cy.ts` and `.cy.js` files count as test files.
 - `--allow-assertion-drop` also accepts lost tests. The JSON receipt gains `lost_tests`; no field was removed.
 
