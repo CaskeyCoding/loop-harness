@@ -94,8 +94,6 @@ cp /tmp/loop-harness/SKILL.md /tmp/loop-harness/SCHEMA.md .claude/skills/backlog
 cp /tmp/loop-harness/drain/SKILL.md .claude/skills/drain/
 ```
 
-For every project at once, use `~/.claude/skills/` in place of `.claude/skills/`.
-
 Then, in Claude Code:
 
 ```text
@@ -117,9 +115,7 @@ the shell rewrites the command as a file path.
   `/drain` holds an item.
 - A fresh clone is not a sandbox for credentials or files.
 
-Once you trust the checks, `/loop /drain` repeats the same step. `/loop` belongs
-to Claude Code, not to this package. This package has no scheduler and sends no
-notifications.
+This package has no scheduler and sends no notifications.
 
 ### How the queue works
 
@@ -132,7 +128,7 @@ notifications.
 - **`done` means merged.** An agent's report that tests pass is a claim; rerun the
   checks and read the diff.
 - **New work becomes a new item,** not a wider current one.
-- **The loop stops when nothing is eligible** and says what needs you.
+- **`/drain` stops when nothing is eligible** and says what needs you.
 
 [`SCHEMA.md`](SCHEMA.md) is the full contract. For a five-item version to learn
 from, see [Lesson 6, the backlog queue](https://caskeycoding.com/blog/lesson-6-the-backlog-queue).
