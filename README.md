@@ -78,12 +78,11 @@ To accept a finding, put `axiom-ok: <reason>` in a comment on that line. For los
 tests or assertions, pass `--allow-assertion-drop "<reason>"`.
 
 The audit reads Python, JavaScript and TypeScript diffs. Everything in the next
-two lists is pinned by a test.
+three lists is pinned by a test.
 
 ### What it flags
 
-**Tests that no longer run.** Reported with the file and the tests and assertions
-lost:
+**Tests that no longer run.** The report names the file and each test:
 
 - a test file deleted, emptied, or moved to a name or folder that pytest,
   unittest or the JavaScript runners skip by default;
@@ -121,9 +120,10 @@ docstring, or a top-level `return` comes before the first assertion.
 `eslint-disable`; additions to an allowlist file; and `--no-verify` or `--admin`
 in scripts and config.
 
-Renaming or moving a test that is still collected is not flagged. A test file
-that the diff shows only as binary is flagged, because it cannot be read. A saved
-diff passed with `--diff-file` that cannot be read in full exits 2.
+These stay clean: renaming or moving a test file, renaming a test, and splitting a
+file, as long as the tests are still collected and their bodies do not change. A
+test file that the diff shows only as binary is flagged, because it cannot be
+read. A saved diff passed with `--diff-file` that cannot be read in full exits 2.
 
 ### What it misses
 
@@ -151,12 +151,22 @@ it. These known cases pass as clean:
   elsewhere. A deleted test also passes when a test of the same name is added in
   another file, or a new test is added in the same file; both look like a move.
 - **Markers under another name,** such as `from pytest import skip`.
-- **Emptied Python tests that cannot be compared:** with `--diff-file`, which has
-  no full files, or in a file that your Python version cannot parse.
+- **Python files that cannot be compared:** with `--diff-file`, which has no full
+  files, or when your Python version cannot parse the file. An emptied body with
+  no `assert` in it, an early `return`, and a class that loses its `Test` prefix
+  or `TestCase` base then pass.
 - **Other languages,** such as Go and Ruby.
 
-One known false alarm: tests moved into a mixin in another file are reported as
-lost, even when a collected class still runs them.
+### Known false alarms
+
+These refactors can be correct and are still flagged:
+
+- assertions moved into a helper, or two assertions merged into one;
+- tests merged into one, by hand or with `parametrize`;
+- a file renamed while its tests are also renamed and rewritten;
+- tests moved into a mixin in another file, even when a collected class runs them.
+
+If the change is right, pass `--allow-assertion-drop "<reason>"`.
 
 ## Give an agent a queue
 

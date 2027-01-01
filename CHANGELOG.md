@@ -9,7 +9,7 @@ semver.
 
 `verdict-axioms --strict` reported clean when a whole test file was deleted. This release fixes that and related cases. A branch that passed 1.4.1 can fail 1.4.2. The README lists what is flagged and what is still missed.
 
-- Lost tests are flagged, with the file and the tests and assertions lost: a test file deleted, emptied, or moved to where a runner does not look by default; and a test deleted, renamed without its `test` prefix, or moved to a file that is not collected. Renaming or moving a test that is still collected stays clean.
+- Lost tests are flagged, with the file and the test names: a test file deleted, emptied, or moved to where a runner does not look by default; and a test deleted, renamed without its `test` prefix, or moved to a file that is not collected. Plain renames, moves and file splits stay clean while the tests are still collected. Some correct refactors are flagged, such as merging two tests; the README lists them.
 - New Python findings: `hollow_test`, a test with an empty body or a top-level `return` before its first assertion; and `uncollected_class`, tests whose class is no longer collected. Both compare the two versions of the file, so they need git and do not run with `--diff-file`.
 - More skip markers: the unittest decorators, `self.skipTest()`, `raise SkipTest`, `pytest.xfail()`, `pytest.importorskip()`, `mark.skip` without the `pytest.` prefix, `xtest`, `xdescribe` and `.skip.each`.
 - `vacuous_assert` reads the assertion as Python instead of matching text. It covers any constant, compared literals, identical sides, `x or True`, non-empty tuples and the unittest methods, plus `expect(true).toBe(true)` and similar. `assert True == x` is no longer flagged.

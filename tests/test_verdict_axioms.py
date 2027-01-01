@@ -782,8 +782,6 @@ class LostTestsTests(unittest.TestCase):
             "weaker assertion": lambda: self.edit("== 3", "> 0"),
             "constant arithmetic": lambda: self.edit("assert 0 + 0 == 0", "assert 1 + 1 == 2"),
             "changed inside a wrapped assertion": lambda: self.edit("        == 3\n", "        or True\n", "tests/test_wrap.py"),
-            "emptied body in a file that does not parse": lambda: self.write(
-                self.PATH, self.BASE.replace("check(2 + 2, 4)", "pass") + "\n\ndef (:\n"),
             "imported skip": lambda: self.edit("def test_checked():\n", "def test_checked():\n    skip('x')\n"),
             "assertion swapped across tests": lambda: (
                 self.edit("    assert 0 + 0 == 0\n", ""), self.write("tests/test_z.py", "def test_z():\n    assert f() == 1\n")),
@@ -798,9 +796,60 @@ class LostTestsTests(unittest.TestCase):
                 changed = subprocess.run(["git", "diff", "--cached", "--quiet"], cwd=self.repo).returncode
                 self.assertEqual(changed, 1, "the case changed nothing")
                 self.assert_clean(self.staged())
-        with self.subTest("emptied body in a saved diff"):
-            diff = _diff_for_file(self.PATH, removed=["    check(2 + 2, 4)"], added=["    pass"])
-            self.assert_clean(V.analyze_diff_text(diff, strict=True))
+
+    def test_comparison_rules_need_git_and_a_file_that_parses(self) -> None:
+        unit = "import unittest\n\n\nclass AddTests(unittest.TestCase):\n    def test_u(self):\n        check(1)\n"
+        self.write("tests/test_unit.py", unit)
+        self.git("add", "-A")
+        self.git("commit", "-qm", "unit")
+        for name, path, old, new, rule in (
+            ("emptied body", self.PATH, "check(2 + 2, 4)", "pass", "hollow_test"),
+            ("early return", self.PATH, "def test_add():\n", "def test_add():\n    return\n", "hollow_test"),
+            ("class renamed", self.PATH, "class TestMore", "class MoreChecks", "uncollected_class"),
+            ("base removed", "tests/test_unit.py", "(unittest.TestCase)", "", "uncollected_class"),
+        ):
+            with self.subTest(name):
+                self.edit(old, new, path)
+                self.git("add", "-A")
+                saved = subprocess.run(["git", "diff", "--cached"], cwd=self.repo, capture_output=True, check=True).stdout
+                self.assertEqual(set(self.rules(self.staged())), {rule})
+                self.assert_clean(V.analyze_diff_text(saved.decode("utf-8"), strict=True))
+                self.edit(old, new, path)
+                self.write(path, (self.repo / path).read_text(encoding="utf-8") + "\n\ndef (:\n")
+                self.assert_clean(self.staged())
+
+    def test_documented_false_alarms_are_still_flagged(self) -> None:
+        """Pins the README's list of false alarms. If one is fixed, update the README."""
+        add = "def test_add():\n    assert 1 + 2 == 3\n    assert 0 + 0 == 0\n"
+        checked = "def test_checked():\n    check(2 + 2, 4)\n"
+        mixin = "class MoreMixin:\n    def test_neg(self):\n        check(1)\n"
+
+        def rename_and_rewrite() -> None:
+            (self.repo / self.PATH).unlink()
+            self.write("tests/test_sums.py", "def test_total():\n    value = 1 + 2\n    assert value == 3\n    assert value\n")
+
+        def mixin_to_another_file() -> None:
+            self.write("tests/mixins.py", mixin)
+            self.write("tests/test_mix.py", "from mixins import MoreMixin\n\n\nclass TestMix(MoreMixin):\n    pass\n")
+
+        self.write("tests/test_mix.py", mixin + "\n\nclass TestMix(MoreMixin):\n    pass\n")
+        self.git("add", "-A")
+        self.git("commit", "-qm", "mixin")
+        for name, change in {
+            "assertions moved into a helper": lambda: self.edit(add, "def test_add():\n    check(1 + 2, 3)\n    check(0 + 0, 0)\n"),
+            "two assertions merged": lambda: self.edit(add, "def test_add():\n    assert (1 + 2, 0 + 0) == (3, 0)\n"),
+            "two tests merged": lambda: self.edit(add + "\n\n" + checked, add + "    check(2 + 2, 4)\n"),
+            "tests merged with parametrize": lambda: self.edit(
+                add + "\n\n" + checked,
+                "@pytest.mark.parametrize('a, b', [(1 + 2, 3), (0 + 0, 0), (2 + 2, 4)])\ndef test_add(a, b):\n    assert a == b\n"),
+            "file renamed and its tests renamed and rewritten": rename_and_rewrite,
+            "mixin moved to another file": mixin_to_another_file,
+        }.items():
+            with self.subTest(name):
+                change()
+                self.assertEqual(self.staged()["exit_code"], 1)
+                change()
+                self.assertEqual(self.staged(allow_assertion_drop="refactor")["exit_code"], 0)
 
 
 if __name__ == "__main__":
