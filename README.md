@@ -37,10 +37,13 @@ verdict_axioms [strict] status=blocked diff=main..HEAD
 exit 1
 ```
 
-Before, with pytest alone: exit 0. After, with the audit: exit 1 and both
-weakened tests named. That is captured output from a two-file demo repository
-built for this README (Windows 11, Python 3.11.9); the diff is trimmed to the
-changed lines. It is one constructed example, not a detection rate.
+Before, with pytest alone: exit 0. After, with the audit: exit 1 and both changes
+flagged. The skip is named by file and line (`test_price.py:9`). The deleted
+assertion is reported only as a net drop of 1, without its file or line.
+
+That is captured output from a two-file demo repository built for this README
+(Windows 11, Python 3.11.9); the diff is trimmed to the changed lines. It is one
+constructed example, not a detection rate.
 
 ## Install
 
@@ -63,8 +66,10 @@ loop-harness verdict-axioms --strict
 ```
 
 It compares the branch with `origin/master`, `origin/main`, `master` or `main`,
-whichever it finds first. On the default branch that diff is empty, so name a
-starting point: `loop-harness verdict-axioms --strict --base HEAD~5`.
+whichever it finds first. On an up-to-date default branch that diff is empty, so
+name a starting point: `loop-harness verdict-axioms --strict --base HEAD~1`
+checks the last commit. That needs at least two commits; a base that does not
+exist exits 2.
 
 Exit codes: 0 clean, 1 findings under `--strict`, 2 could not read the diff.
 Without `--strict` it only reports.

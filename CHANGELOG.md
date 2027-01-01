@@ -5,12 +5,14 @@ since 2026-10-10; releases after that do not change it. Generated `BACKLOG.md`
 files pin the schema version, not the repository release. Schema changes follow
 semver.
 
-## 1.4.1, unreleased
+## 1.4.1, 2027-01-01
 
 - `hypercheck --benchmark` works on Python 3.12 and later. One seeded mutant relied on `sum()` rounding floats in order; Python 3.12 made `sum()` compensate for that, so the mutant survived and the benchmark raised `AdequacyError`. The mutant now adds left to right itself. The test and its thresholds are unchanged.
 - `loop-harness --version` and the package metadata report the release version. Release 1.4.0 reported 1.2.0. The version now has one source, `loop_harness/__init__.py`.
 - CI runs the unit tests on Python 3.11 and 3.14 for every pull request and push to `master`.
 - README opens with the problem, a captured run, one install command and one first run. Claims that could not be checked were removed, and the README states that `ci-slice` can miss a test whose import is built at run time.
+- `SKILL.md` and `ci_slice.py` no longer call the slice sound. Slicing behavior is unchanged.
+- CI actions are pinned to full commit SHAs.
 - Package description, keywords and links match the README.
 
 ## 1.4.0, 2026-12-30
