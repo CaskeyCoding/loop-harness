@@ -7,9 +7,9 @@
 
 **For developers who let coding agents open pull requests: a green test run does not tell you whether the agent fixed the code or weakened the tests.**
 
-`loop-harness` reads the diff and flags skipped and deleted tests, lost
-assertions and bypassed checks. It also gives the agent a `BACKLOG.md` queue to work from, one
-item at a time.
+`loop-harness` reads the diff and flags common ways to weaken tests: skip
+markers, deleted tests and lost assertions. It also gives the agent a
+`BACKLOG.md` queue to work from, one item at a time.
 
 Here is a branch whose last commit says "fix discount, tests pass":
 
@@ -33,13 +33,13 @@ verdict_axioms [strict] status=blocked diff=main..HEAD
   escape_hatches=1 (unannotated=1, annotated=0)  test_assertions: +0 / -1 (net=-1)
   categories: python=1
   - [python/pytest_skip] test_price.py:9: @pytest.mark.skip(reason="flaky")
-  - [test_assertions] net drop of 1 assertion(s) (unjustified net drop)
+  - [test_assertions] net drop of 1 assertion(s): test_price.py -1 (unjustified net drop)
 exit 1
 ```
 
 Before, with pytest alone: exit 0. After, with the audit: exit 1 and both changes
 flagged. The skip is named by file and line (`test_price.py:9`). The deleted
-assertion is reported only as a net drop of 1, without its file or line.
+assertion is reported as a net drop of 1 in that file, without its line.
 
 That is captured output from a two-file demo repository built for this README
 (Windows 11, Python 3.11.9); the diff is trimmed to the changed lines. It is one
@@ -77,31 +77,86 @@ Without `--strict` it only reports.
 To accept a finding, put `axiom-ok: <reason>` in a comment on that line. For lost
 tests or assertions, pass `--allow-assertion-drop "<reason>"`.
 
-The audit reads Python, JavaScript and TypeScript diffs. It flags:
+The audit reads Python, JavaScript and TypeScript diffs. Everything in the next
+two lists is pinned by a test.
 
-- skip and ignore markers, and assertions that are always true;
-- tests that no longer run: a test file deleted, emptied or moved where a runner
-  does not look by default, and a test deleted or renamed out of collection;
-- Python tests whose body became `pass`, `...` or an immediate `return`;
-- a net loss of test assertions, allowlist additions and guard bypass flags.
+### What it flags
 
-Renaming or moving a test that still runs is not flagged.
+**Tests that no longer run.** Reported with the file and the tests and assertions
+lost:
+
+- a test file deleted, emptied, or moved to a name or folder that pytest,
+  unittest or the JavaScript runners skip by default;
+- a test deleted, renamed without its `test` prefix, or moved to a file that is
+  not collected;
+- a Python class that loses its `Test` prefix or its `TestCase` base. A
+  mixin used by a collected class in the same file still counts as running.
+
+**Python tests that no longer check.** The body becomes `pass`, `...` or only a
+docstring, or a top-level `return` comes before the first assertion.
+
+**Skip markers:**
+
+- pytest: `@pytest.mark.skip`, `skipif` and `xfail`, the same through
+  `from pytest import mark`, `pytest.skip()`, `pytest.xfail()` and
+  `pytest.importorskip()`;
+- unittest: `@unittest.skip`, `skipIf`, `skipUnless` and `expectedFailure`,
+  `self.skipTest()` and `raise SkipTest`;
+- JavaScript: `.skip` and `.skip.each` on `test`, `it` and `describe`, and
+  `xit`, `xtest` and `xdescribe`.
+
+**Assertions that are always true:**
+
+- a constant, such as `assert True`, `assert 2` or `assert not None`;
+- two literals compared, such as `2 == 2`, or two identical sides with no call,
+  such as `x == x`;
+- `x or True`, and a non-empty tuple, such as `assert (x, "message")`;
+- the same inside `assertTrue`, `assertFalse`, `assertEqual`, `assertIs`,
+  `assertIsNone` and `assertIsNotNone`;
+- JavaScript: `expect(true).toBe(true)`, `toEqual`, `toStrictEqual` or
+  `toBeTruthy()`, and `assert(true)` or `assert.ok(true)`.
+
+**Also:** a net loss of test assertions across the diff; `# noqa`,
+`# type: ignore`, `# pragma: no cover`, `@ts-ignore`, `@ts-expect-error` and
+`eslint-disable`; additions to an allowlist file; and `--no-verify` or `--admin`
+in scripts and config.
+
+Renaming or moving a test that is still collected is not flagged. A test file
+that the diff shows only as binary is flagged, because it cannot be read. A saved
+diff passed with `--diff-file` that cannot be read in full exits 2.
 
 ### What it misses
 
 It does not run your code, so it reports the weakened test and not the bug behind
-it. It also misses:
+it. These known cases pass as clean:
 
-- a test file moved outside a folder your own settings name, such as pytest
-  `testpaths`. It knows the default naming rules and does not read your settings;
-- a JavaScript or TypeScript test whose body is emptied, when it held no
-  `expect` or `assert` call or when other assertions are added;
-- an assertion made weaker but not always true, such as `== 3` changed to `> 0`;
-- an assertion removed from one test while another is added elsewhere. Assertions
-  are counted across the whole diff;
-- a deleted test, when a test of the same name is added in another file or a
-  new test is added in the same file. Both count as a move or a rename;
-- emptied Python tests with `--diff-file`, which has no full files to compare.
+- **Checks that never run or cannot fail:** assertions under `if False`, a
+  `return` inside `if True`, `try`/`except` or `suppress` around an assertion, a
+  mocked target, and a helper whose own check was gutted or whose call was
+  replaced, including by `return other_call()`.
+- **Weaker or wrong checks:** `== 3` changed to `> 0` or to another number, a
+  looser `approx` tolerance, constant arithmetic such as `1 + 1 == 2`, dropped or
+  emptied `parametrize` cases, and an edit inside an assertion that spans several
+  lines.
+- **Tests left in the file but not defined:** wrapped in a triple-quoted string,
+  placed under `if False`, or nested in another function.
+- **Tests switched off elsewhere:** `collect_ignore`, `-k` or `testpaths` in
+  pytest settings, a file moved outside `testpaths`, `__test__ = False`,
+  `del test_x`, `test_x = None`, a test class given an `__init__`, and a base
+  class swapped for another one.
+- **JavaScript and TypeScript:** `it.only`, an early `return`, an emptied body
+  that held no `expect` or `assert`, and a deleted test whose name is not on the
+  same line as `it(`.
+- **Counting:** an assertion removed from one test while another is added
+  elsewhere. A deleted test also passes when a test of the same name is added in
+  another file, or a new test is added in the same file; both look like a move.
+- **Markers under another name,** such as `from pytest import skip`.
+- **Emptied Python tests that cannot be compared:** with `--diff-file`, which has
+  no full files, or in a file that your Python version cannot parse.
+- **Other languages,** such as Go and Ruby.
+
+One known false alarm: tests moved into a mixin in another file are reported as
+lost, even when a collected class still runs them.
 
 ## Give an agent a queue
 

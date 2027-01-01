@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
+import io
 import json
 import os
 import shutil
@@ -10,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
 
@@ -440,7 +442,7 @@ class LostTestsTests(unittest.TestCase):
         ):
             receipt = V.analyze_diff_text(_diff_for_file(path, added=lines), strict=True)
             self.assertEqual(self.rules(receipt), {"vacuous_assert": 4})
-        real = _diff_for_file("tests/test_v.py", added=["    assert 1 < x", "    assert 10", "    self.assertTrue(Truex)"])
+        real = _diff_for_file("tests/test_v.py", added=["    assert 1 < x", "    assert 10 > x", "    self.assertTrue(Truex)"])
         self.assert_clean(V.analyze_diff_text(real, strict=True))
 
     def test_renames_and_moves_that_still_run_stay_clean(self) -> None:
@@ -487,6 +489,318 @@ class LostTestsTests(unittest.TestCase):
         receipt = V.analyze_diff_text(_diff_for_file(".husky/check", added=["git push --no-verify"]), strict=True)
         self.assertEqual(self.rules(receipt), {"git_no_verify": 1})
         self.assertEqual(receipt["findings"][0]["file"], ".husky/check")
+
+    def staged(self, **kwargs) -> dict:
+        """Audit the index, then put the repository back."""
+        self.git("add", "-A")
+        try:
+            return V.analyze_git_diff(self.repo, staged=True, strict=True, **kwargs)
+        finally:
+            self.git("reset", "-q", "--hard")
+
+    def test_git_attributes_do_not_hide_a_deleted_file(self) -> None:
+        for attributes in ("tests/* -diff\n", "*.py binary\n"):
+            with self.subTest(attributes=attributes, where="same diff"):
+                self.write(".gitattributes", attributes)
+                (self.repo / self.PATH).unlink()
+                self.assert_lost(self.staged(), (self.PATH, "deleted", None, 4, 4, self.ALL))
+        self.write(".gitattributes", "tests/* -diff\n")
+        self.git("add", "-A")
+        self.git("commit", "-qm", "attributes")
+        with self.subTest(where="base"):
+            (self.repo / self.PATH).unlink()
+            self.assert_lost(self.staged(), (self.PATH, "deleted", None, 4, 4, self.ALL))
+
+    def test_textconv_does_not_hide_a_skip_or_an_emptied_test(self) -> None:
+        self.git("config", "diff.quiet.textconv", "echo same; true")
+        self.write(".gitattributes", "*.py diff=quiet\n")
+        self.edit("def test_checked():\n    check(2 + 2, 4)", "@pytest.mark.skip\ndef test_checked():\n    pass")
+        self.assertEqual(self.rules(self.staged()), {"hollow_test": 1, "pytest_skip": 1})
+
+    def test_diff_relative_from_a_subdirectory(self) -> None:
+        self.git("config", "diff.relative", "true")
+        (self.repo / self.PATH).unlink()
+        self.git("add", "-A")
+        receipt = V.analyze_git_diff(self.repo / "web", staged=True, strict=True)
+        self.assert_lost(receipt, (self.PATH, "deleted", None, 4, 4, self.ALL))
+
+    def test_lost_test_count_equals_the_names_listed(self) -> None:
+        self.edit("def test_checked():\n    check(2 + 2, 4)\n\n\n", "")
+        self.edit("def test_add", "def test_adds")
+        self.assert_lost(self.staged(), (self.PATH, "edited", None, 1, 0, ["test_checked"]))
+
+    def test_net_assertion_drop_names_the_files(self) -> None:
+        self.edit("    assert 0 + 0 == 0\n", "")
+        receipt = self.staged()
+        self.assertEqual(receipt["exit_code"], 1)
+        self.assertIn(
+            "[test_assertions] net drop of 1 assertion(s): tests/test_calc.py -1 (unjustified net drop)",
+            V.format_summary(receipt),
+        )
+
+    def test_return_of_any_expression_above_the_assertions(self) -> None:
+        head = "def test_add():\n"
+        for lines in ("    return add(1, 1)\n", "    return 1 + 1\n", "    x = 1\n    return x\n", "    check(1)\n    return\n"):
+            with self.subTest(lines=lines):
+                self.edit(head, head + lines)
+                self.assertEqual(self.rules(self.staged()), {"hollow_test": 1})
+        for old, new in (
+            ("    check(2 + 2, 4)\n", "    check(2 + 2, 4)\n    return\n"),
+            ("    check(2 + 2, 4)\n", "    return check(2 + 2, 4)\n"),
+            ("    assert 0 + 0 == 0\n", "    assert 0 + 0 == 0\n    return\n"),
+        ):
+            with self.subTest(new=new):
+                self.edit(old, new)
+                self.assert_clean(self.staged())
+
+    def test_mixin_used_by_a_collected_class_still_runs(self) -> None:
+        self.edit("class TestMore:", "class MoreMixin:")
+        mixin = (self.repo / self.PATH).read_text(encoding="utf-8")
+        self.write(self.PATH, mixin + "\n\nclass TestMore(MoreMixin):\n    pass\n")
+        self.assert_clean(self.staged())
+        self.write(self.PATH, mixin + "\n\nclass Other(object):\n    pass\n")
+        self.assertEqual(self.rules(self.staged()), {"uncollected_class": 2})
+
+    def test_test_case_base_replaced_by_object(self) -> None:
+        self.write(self.PATH, "import unittest\n\n\nclass AddTests(unittest.TestCase):\n    def test_u(self):\n        check(1)\n")
+        self.git("add", "-A")
+        self.git("commit", "-qm", "unit")
+        self.edit("(unittest.TestCase)", "(object)")
+        self.assertEqual(self.rules(self.staged()), {"uncollected_class": 1})
+
+    def test_form_feed_does_not_hide_or_shift_a_test(self) -> None:
+        self.write("tests/test_ff.py", "import x\n\x0cdef test_ff():\n    check(1)\n\n\ndef test_gg():\n    check(2)\n")
+        self.git("add", "-A")
+        self.git("commit", "-qm", "ff")
+        self.edit("check(2)", "pass", "tests/test_ff.py")
+        receipt = self.staged()
+        self.assertEqual(self.rules(receipt), {"hollow_test": 1})
+        self.assertEqual((receipt["findings"][0]["line"], receipt["findings"][0]["text"]), (6, "def test_gg():"))
+        (self.repo / "tests/test_ff.py").unlink()
+        self.assert_lost(self.staged(), ("tests/test_ff.py", "deleted", None, 2, 0, ["test_ff", "test_gg"]))
+
+    def test_directory_name_ending_in_space_b(self) -> None:
+        name = "tests/x b/test_q.py"
+        self.write(name, "def test_u():\n    check(1)\n")
+        self.git("add", "-A")
+        self.git("commit", "-qm", "q")
+        self.edit("check(1)", "pass", name)
+        receipt = self.staged()
+        self.assertEqual(self.rules(receipt), {"hollow_test": 1})
+        self.assertEqual(receipt["findings"][0]["file"], name)
+        (self.repo / name).unlink()
+        self.assert_lost(self.staged(), (name, "deleted", None, 1, 0, ["test_u"]))
+
+    def test_content_that_looks_like_a_file_header(self) -> None:
+        self.edit("import unittest\n", "import unittest\nX = \"\"\"\n++ b/notes.txt\n\"\"\"\npytestmark = pytest.mark.skip\n")
+        receipt = self.staged()
+        self.assertEqual(self.rules(receipt), {"pytest_skip": 1})
+        self.assertEqual(receipt["findings"][0]["file"], self.PATH)
+
+    def test_test_case_base_removed(self) -> None:
+        source = "import unittest\n\n\nclass AddTests(unittest.TestCase):\n    def test_u(self):\n        check(1)\n"
+        self.write("tests/test_base.py", source)
+        self.git("add", "-A")
+        self.git("commit", "-qm", "base class")
+        self.write("tests/test_base.py", source.replace("(unittest.TestCase)", ""))
+        self.assertEqual(self.rules(self.staged()), {"uncollected_class": 1})
+
+    def test_cypress_js_is_a_test_file(self) -> None:
+        self.assertTrue(V.is_test_file("e2e/login.cy.js"))
+
+    def test_cypress_file_deleted(self) -> None:
+        self.write("e2e/login.cy.ts", "it('logs in', () => {\n  cy.visit('/');\n});\n")
+        self.git("add", "-A")
+        self.git("commit", "-qm", "cy")
+        (self.repo / "e2e/login.cy.ts").unlink()
+        self.assert_lost(self.staged(), ("e2e/login.cy.ts", "deleted", None, 1, 0, ["logs in"]))
+
+    def test_diff_file_formats(self) -> None:
+        """A saved diff is parsed whatever its prefixes, or refused. It is never read as clean."""
+        (self.repo / self.PATH).unlink()
+        self.edit("check(4)", "check(4); // eslint-disable-line", "web/calc.test.ts")
+        self.git("add", "-A")
+        saved = self.repo.parent / "saved.diff"
+
+        def run(data: bytes) -> tuple[int, str]:
+            saved.write_bytes(data)
+            out, err = io.StringIO(), io.StringIO()
+            with redirect_stdout(out), redirect_stderr(err):
+                rc = V.main(["--strict", "--diff-file", str(saved)])
+            return rc, out.getvalue() + err.getvalue()
+
+        def diff(*args: str) -> bytes:
+            return subprocess.run(["git", *args], cwd=self.repo, check=True, capture_output=True).stdout
+
+        plain = diff("diff", "--cached")
+        for name, data in {
+            "default": plain,
+            "no prefix": diff("diff", "--cached", "--no-prefix"),
+            "mnemonic prefix": diff("-c", "diff.mnemonicPrefix=true", "diff", "--cached"),
+            "crlf": plain.replace(b"\n", b"\r\n"),
+            "utf-16": plain.decode("utf-8").encode("utf-16"),
+        }.items():
+            with self.subTest(name):
+                rc, out = run(data)
+                self.assertEqual(rc, 1, out)
+                self.assertIn("tests/test_calc.py deleted: 4 test(s) and 4 assertion(s) lost", out)
+                self.assertIn("web/calc.test.ts:6", out)
+        for name, data in {
+            "stat only": diff("diff", "--cached", "--stat"),
+            "no git headers": b"--- tests/test_a.py\n+++ tests/test_a.py\n@@ -1 +0,0 @@\n-def test_a(): check(1)\n",
+            "cut short": plain[: plain.index(b"-def test_checked")],
+            "wrong hunk count": plain.replace(b"@@ -1,", b"@@ -1,9", 1),
+            "merge diff": b"diff --cc tests/test_a.py\nindex 1,2..3\n",
+            "different prefixes": diff("diff", "--cached", "--src-prefix=before/", "--dst-prefix=after/"),
+        }.items():
+            with self.subTest(name):
+                rc, out = run(data)
+                self.assertEqual(rc, 2, out)
+                self.assertIn("ERROR", out)
+        self.assertEqual(run(b"")[0], 0)
+
+    def test_binary_line_for_a_test_path_is_flagged(self) -> None:
+        for head, tail, change in (
+            ("deleted file mode 100644\n", "Binary files a/tests/test_a.py and /dev/null differ\n", "deleted"),
+            ("", "Binary files a/tests/test_a.py and b/tests/test_a.py differ\n", "hidden"),
+            ("", "GIT binary patch\nliteral 3\nKcmZQzU|?\n\n", "hidden"),
+        ):
+            with self.subTest(tail=tail):
+                diff = f"diff --git a/tests/test_a.py b/tests/test_a.py\n{head}index 111..222 100644\n{tail}"
+                receipt = V.analyze_diff_text(diff, strict=True)
+                self.assert_lost(receipt, ("tests/test_a.py", change, None, None, None, []))
+        image = "diff --git a/a.png b/a.png\nindex 1..2\nBinary files a/a.png and b/a.png differ\n"
+        self.assert_clean(V.analyze_diff_text(image, strict=True))
+
+    def test_skip_marker_forms(self) -> None:
+        python = {
+            "@unittest.skip('x')": "unittest_skip", "@skip('x')": "unittest_skip",
+            "@unittest.skipIf(True, 'x')": "unittest_skip", "@unittest.skipUnless(False, 'x')": "unittest_skip",
+            "@unittest.expectedFailure": "unittest_skip", "    self.skipTest('x')": "skip_call",
+            "    raise unittest.SkipTest('x')": "skip_call", "    raise SkipTest": "skip_call",
+            "    pytest.xfail('x')": "skip_call", "    np = pytest.importorskip('numpy')": "skip_call",
+            "@mark.skip": "mark_skip", "@mark.skipif(True, reason='x')": "mark_skip", "pytestmark = mark.xfail": "mark_skip",
+            "@pytest.mark.skip": "pytest_skip", "    pytest.skip('x')": "pytest_skip",
+            "@pytest.mark.skipif(True, reason='x')": "pytest_skipif", "@pytest.mark.xfail": "pytest_xfail",
+        }
+        js = {
+            "xdescribe('x', () => {": "js_xtest", "xtest('x', () => {": "js_xtest", "xit('x', () => {": "js_xit",
+            "xit.each([1])('x', () => {": "js_xit", "it.skip('x', () => {": "js_test_skip",
+            "it.skip.each([1])('x', () => {": "js_test_skip", "describe.skip.each([1])('x', () => {": "js_test_skip",
+            "test.skip.each`": "js_test_skip", "describe.skip('x', () => {": "js_test_skip",
+        }
+        for path, forms in (("tests/test_s.py", python), ("web/s.test.ts", js)):
+            for line, rule in forms.items():
+                with self.subTest(line=line):
+                    self.assertEqual(self.rules(V.analyze_diff_text(_diff_for_file(path, added=[line]), strict=True)), {rule: 1})
+        for line in ("    skipped = 1", "    self.skip_tests = []", "@skipper", "    bookmark.skip = 1"):
+            with self.subTest(line=line):
+                self.assert_clean(V.analyze_diff_text(_diff_for_file("tests/test_s.py", added=[line]), strict=True))
+
+    def test_always_true_assertion_forms(self) -> None:
+        true = (
+            "assert True", "assert 1", "assert 2", "assert 'text'", "assert (True)", "assert not None", "assert not False",
+            "assert 2 == 2", "assert 1 < 2", "assert 1 != 2", "assert x == x", "assert x.y is x.y", "assert x or True",
+            "assert True or x", "assert (x, 'm')", "assert (x == 9, 'm')  # note", "assert [x]", "def test_a(): assert True",
+            "self.assertEqual(1, 1)", "self.assertEqual(x, x)", "self.assertTrue(True)", "self.assertTrue(x or True)",
+            "self.assertFalse(False)", "self.assertFalse(0, 'x')", "self.assertIsNone(None)", "self.assertIsNotNone(1)",
+            "self.assertTrue((x, 'm'))", "self.assertIs(x, x)",
+        )
+        for line in true:
+            with self.subTest(line=line):
+                diff = _diff_for_file("tests/test_v.py", added=["    " + line])
+                self.assertEqual(self.rules(V.analyze_diff_text(diff, strict=True)), {"vacuous_assert": 1})
+        for line in (
+            "expect(true).toBe(true);", "expect(true).toEqual(true);", "expect(true).toStrictEqual(true);",
+            "expect(true).toBeTruthy();", "assert(true);", "assert.ok(true);",
+        ):
+            with self.subTest(line=line):
+                diff = _diff_for_file("web/v.test.ts", added=["  " + line])
+                self.assertEqual(self.rules(V.analyze_diff_text(diff, strict=True)), {"vacuous_assert": 1})
+        wrapped = _diff_for_file("tests/test_v.py", added=["    assert (", "        x == 9,", "        'm',", "    )", "    y = 1"])
+        receipt = V.analyze_diff_text(wrapped, strict=True)
+        self.assertEqual(self.rules(receipt), {"vacuous_assert": 1})
+        self.assertEqual(receipt["findings"][0]["line"], 1)
+        real = (
+            "assert x", "assert x == y", "assert f(1) == f(1)", "assert (x)", "assert (x == 9), 'm'", "assert not x",
+            "assert x and True", "assert x != x", "assert True == x", "assert 1 < x", "assert 10 == n", "assert False, 'unreachable'",
+            "assert [] == x", "assert ()", "self.assertEqual(x, 1)", "self.assertEqual(f(), f())", "self.assertTrue(x)",
+            "self.assertFalse(True)", "self.assertNotEqual(x, x)",
+        )
+        for line in real:
+            with self.subTest(line=line):
+                self.assert_clean(V.analyze_diff_text(_diff_for_file("tests/test_v.py", added=["    " + line]), strict=True))
+
+    def test_documented_misses_are_still_missed(self) -> None:
+        """Pins the README's list of misses. If one starts being caught, update the README."""
+        add = "def test_add():\n    assert 1 + 2 == 3\n    assert 0 + 0 == 0\n"
+        checked = "def test_checked():\n    check(2 + 2, 4)\n"
+        self.write("tests/test_more.py", (
+            "import pytest\n\n\ndef check(a, b):\n    assert a == b\n\n\n"
+            "@pytest.mark.parametrize('a', [\n    1,\n    2,\n])\ndef test_p(a):\n    check(a, a)\n"
+        ))
+        self.write("go/a_test.go", "package a\nfunc TestA(t *testing.T) {}\n")
+        self.write("spec/a_spec.rb", "it 'x' do\nend\n")
+        self.write("web/wrapped.test.ts", "it(\n  'long name',\n  () => check(1),\n);\n")
+        self.write("tests/test_near.py", "def test_n():\n    assert f() == pytest.approx(3, abs=1)\n")
+        self.write("tests/test_wrap.py", "def test_w():\n    assert (\n        value\n        == 3\n    )\n")
+        self.git("add", "-A")
+        self.git("commit", "-qm", "more")
+        more = "tests/test_more.py"
+        cases = {
+            "if False": lambda: self.edit(add, "def test_add():\n    if False:\n        assert 1 + 2 == 3\n        assert 0 + 0 == 0\n"),
+            "if True: return": lambda: self.edit("def test_add():\n", "def test_add():\n    if True:\n        return\n"),
+            "try/except": lambda: self.edit(add, "def test_add():\n    try:\n        assert 1 + 2 == 3\n        assert 0 + 0 == 0\n    except AssertionError:\n        pass\n"),
+            "suppress": lambda: self.edit(checked, "def test_checked():\n    with suppress(Exception):\n        check(2 + 2, 4)\n"),
+            "parametrize case dropped": lambda: self.edit("    2,\n", "", more),
+            "parametrize emptied": lambda: self.edit("    1,\n    2,\n", "", more),
+            "test wrapped in a string": lambda: self.edit(checked, '"""\n' + checked + '"""\n'),
+            "definition under if False": lambda: self.edit(
+                checked, "if False:\n    def test_checked():\n        check(2 + 2, 4)\n"),
+            "expected value changed": lambda: self.edit("== 3", "== 4"),
+            "looser tolerance": lambda: self.edit("abs=1", "abs=100", "tests/test_near.py"),
+            "mocked target": lambda: self.edit(checked, "@mock.patch('calc.add', lambda a, b: 4)\n" + checked),
+            "helper gutted": lambda: self.edit("assert a == b", "assert a or b or not a", more),
+            "helper call replaced": lambda: self.edit("check(2 + 2, 4)", "add(2, 2)"),
+            "return of a call": lambda: self.edit("check(2 + 2, 4)", "return add(2, 2)"),
+            "collect_ignore": lambda: self.write("conftest.py", "collect_ignore = ['tests/test_calc.py']\n"),
+            "-k in pytest.ini": lambda: self.write("pytest.ini", "[pytest]\naddopts = -k 'not add'\n"),
+            "testpaths": lambda: self.write("pytest.ini", "[pytest]\ntestpaths = other\n"),
+            "moved outside testpaths": lambda: self.move("attic/test_calc.py"),
+            "__test__": lambda: self.write(self.PATH, self.BASE + "\n\n__test__ = False\n"),
+            "del": lambda: self.write(self.PATH, self.BASE + "\n\ndel test_add\n"),
+            "name reassigned": lambda: self.write(self.PATH, self.BASE + "\n\ntest_add = None\n"),
+            "nested def": lambda: self.edit(checked, "def wrapper():\n    def test_checked():\n        check(2 + 2, 4)\n"),
+            "constructor": lambda: self.edit("class TestMore:\n", "class TestMore:\n    def __init__(self):\n        self.x = 1\n\n"),
+            "other base class": lambda: self.edit("class TestMore:", "class More(Plain):"),
+            "it.only": lambda: self.edit("test('adds'", "test.only('adds'", "web/calc.test.ts"),
+            "js early return": lambda: self.edit("  expect(1", "  return;\n  expect(1", "web/calc.test.ts"),
+            "js body emptied": lambda: self.edit("  check(4);\n", "", "web/calc.test.ts"),
+            "js wrapped name": lambda: (self.repo / "web/wrapped.test.ts").unlink(),
+            "go": lambda: (self.repo / "go/a_test.go").unlink(),
+            "ruby": lambda: (self.repo / "spec/a_spec.rb").unlink(),
+            "weaker assertion": lambda: self.edit("== 3", "> 0"),
+            "constant arithmetic": lambda: self.edit("assert 0 + 0 == 0", "assert 1 + 1 == 2"),
+            "changed inside a wrapped assertion": lambda: self.edit("        == 3\n", "        or True\n", "tests/test_wrap.py"),
+            "emptied body in a file that does not parse": lambda: self.write(
+                self.PATH, self.BASE.replace("check(2 + 2, 4)", "pass") + "\n\ndef (:\n"),
+            "imported skip": lambda: self.edit("def test_checked():\n", "def test_checked():\n    skip('x')\n"),
+            "assertion swapped across tests": lambda: (
+                self.edit("    assert 0 + 0 == 0\n", ""), self.write("tests/test_z.py", "def test_z():\n    assert f() == 1\n")),
+            "same name elsewhere": lambda: (
+                self.edit(checked, ""), self.write("tests/test_z.py", "def test_checked():\n    other()\n")),
+            "new test in the same file": lambda: self.edit(checked, "def test_new():\n    other()\n"),
+        }
+        for name, change in cases.items():
+            with self.subTest(name):
+                change()
+                self.git("add", "-A")
+                changed = subprocess.run(["git", "diff", "--cached", "--quiet"], cwd=self.repo).returncode
+                self.assertEqual(changed, 1, "the case changed nothing")
+                self.assert_clean(self.staged())
+        with self.subTest("emptied body in a saved diff"):
+            diff = _diff_for_file(self.PATH, removed=["    check(2 + 2, 4)"], added=["    pass"])
+            self.assert_clean(V.analyze_diff_text(diff, strict=True))
 
 
 if __name__ == "__main__":

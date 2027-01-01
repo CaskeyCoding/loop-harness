@@ -5,15 +5,19 @@ since 2026-10-10; releases after that do not change it. Generated `BACKLOG.md`
 files pin the schema version, not the repository release. Schema changes follow
 semver.
 
-## 1.4.2, unreleased
+## 1.4.2, 2027-01-01
 
-`verdict-axioms --strict` reported clean when a whole test file was deleted. This release fixes that and the related cases below. A branch that passed 1.4.1 can fail 1.4.2.
+`verdict-axioms --strict` reported clean when a whole test file was deleted. This release fixes that and related cases. A branch that passed 1.4.1 can fail 1.4.2. The README lists what is flagged and what is still missed.
 
-- Lost tests are flagged, with the file and the number of tests and assertions lost: a test file deleted, emptied, or renamed or moved to where a runner does not collect it by default; and a test deleted, renamed without its `test` prefix, or moved to a file that is not collected. Renaming or moving a test that is still collected stays clean.
-- New Python findings: `hollow_test`, a test whose body became `pass`, `...` or an immediate `return`; and `uncollected_class`, tests whose class lost its `Test` prefix. Both compare the two versions of the file, so they need git and do not run with `--diff-file`.
-- `vacuous_assert` also matches `assert 1`, `self.assertTrue(True)` and similar in Python, and `expect(true).toBe(true)` and `assert(true)` in JavaScript and TypeScript.
-- With `diff.noprefix` or `diff.mnemonicPrefix` set in git, the audit read no files and always reported clean. It now sets its own prefixes. File names with non-ASCII characters are read too.
-- Paths that start with a dot keep it, so guard bypasses in `.husky/` and `.githooks/` are seen.
+- Lost tests are flagged, with the file and the tests and assertions lost: a test file deleted, emptied, or moved to where a runner does not look by default; and a test deleted, renamed without its `test` prefix, or moved to a file that is not collected. Renaming or moving a test that is still collected stays clean.
+- New Python findings: `hollow_test`, a test with an empty body or a top-level `return` before its first assertion; and `uncollected_class`, tests whose class is no longer collected. Both compare the two versions of the file, so they need git and do not run with `--diff-file`.
+- More skip markers: the unittest decorators, `self.skipTest()`, `raise SkipTest`, `pytest.xfail()`, `pytest.importorskip()`, `mark.skip` without the `pytest.` prefix, `xtest`, `xdescribe` and `.skip.each`.
+- `vacuous_assert` reads the assertion as Python instead of matching text. It covers any constant, compared literals, identical sides, `x or True`, non-empty tuples and the unittest methods, plus `expect(true).toBe(true)` and similar. `assert True == x` is no longer flagged.
+- Git settings and attributes no longer hide files: `diff.noprefix`, `diff.mnemonicPrefix`, `diff.relative`, `textconv`, and `-diff` or `binary` in `.gitattributes`. A test file shown only as binary is flagged.
+- The diff parser counts hunk lines, so file content cannot be mistaken for a header. It reads diffs without prefixes, UTF-16 files, form feeds, and unusual file names. `--diff-file` exits 2 on input it cannot read in full; before, such input was reported clean.
+- Paths that start with a dot keep it, so guard bypasses in `.husky/` are seen.
+- A net assertion drop names the files.
+- Cypress `.cy.ts` and `.cy.js` files count as test files.
 - `--allow-assertion-drop` also accepts lost tests. The JSON receipt gains `lost_tests`; no field was removed.
 
 ## 1.4.1, 2027-01-01

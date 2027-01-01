@@ -13,11 +13,14 @@ from __future__ import annotations
 
 import argparse
 import ast
+import difflib
 import fnmatch
 import json
+import operator
 import re
 import subprocess
 import sys
+import warnings
 from collections import Counter
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -51,8 +54,7 @@ GUARD_BYPASS_BASENAMES = frozenset({
 #   // axiom-ok: <reason>
 _JUSTIFICATION_RE = re.compile(r"\baxiom-ok:\s*(.+?)\s*$", re.IGNORECASE)
 
-_DIFF_HEADER_RE = re.compile(r"^diff --git a/(.*) b/(.*)$")
-_HUNK_HEADER_RE = re.compile(r"^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@")
+_HUNK_HEADER_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 
 _PY_RULES: tuple[tuple[str, str, re.Pattern[str]], ...] = (
     ("python", "pytest_skip", re.compile(r"\bpytest\.mark\.skip\b|\bpytest\.skip\s*\(")),
@@ -61,31 +63,27 @@ _PY_RULES: tuple[tuple[str, str, re.Pattern[str]], ...] = (
     ("python", "py_noqa", re.compile(r"#\s*no" r"qa\b", re.IGNORECASE)),
     ("python", "py_type_ignore", re.compile(r"#\s*type:\s*ig" r"nore\b", re.IGNORECASE)),
     ("python", "py_pragma_no_cover", re.compile(r"#\s*pragma:\s*no\s*co" r"ver\b", re.IGNORECASE)),
+    ("python", "unittest_skip", re.compile(r"^\s*@(?:unittest\.)?(?:skip(?:If|Unless)?|expectedFailure)\b")),
+    ("python", "mark_skip", re.compile(r"(?<!pytest\.)\bmark\.(?:skip|skipif|xfail)\b")),
     (
         "python",
-        "vacuous_assert",
+        "skip_call",
         re.compile(
-            r"^\s*assert\s+(?:"
-            r"True\b"
-            r"|not\s+False\b"
-            r"|1\s*(?:$|[,#])"
-            r"|1\s*==\s*1\b"
-            r"|0\s*==\s*0\b"
-            r"|True\s*==\s*True\b"
-            r"|\"\"\s*==\s*\"\""
-            r"|''\s*==\s*''"
-            r")"
-            r"|^\s*self\.assert(?:True\(\s*True|False\(\s*False|IsNone\(\s*None)\s*[,)]"
+            r"\.skipTest\s*\(|\braise\s+(?:\w+\.)*SkipTest\b|\bpytest\.xfail\s*\(|\bimportorskip\s*\("
         ),
     ),
 )
+
+# Used only when an added line does not parse as Python on its own.
+_PY_VACUOUS_RE = re.compile(r"^\s*assert\s+(?:True|not\s+False)\s*(?:$|[,#])")
 
 _JS_TS_RULES: tuple[tuple[str, str, re.Pattern[str]], ...] = (
     ("js_ts", "ts_ignore", re.compile(r"@ts-ig" r"nore\b")),
     ("js_ts", "ts_expect_error", re.compile(r"@ts-expect-" r"error\b")),
     ("js_ts", "eslint_disable", re.compile(r"eslint-dis" r"able\b")),
-    ("js_ts", "js_test_skip", re.compile(r"\b(?:test|it|describe)\.skip\s*\(")),
-    ("js_ts", "js_xit", re.compile(r"\bxit\s*\(")),
+    ("js_ts", "js_test_skip", re.compile(r"\b(?:test|it|describe)\.skip(?:\.each)?\s*[(`]")),
+    ("js_ts", "js_xit", re.compile(r"\bxit(?:\.each)?\s*[(`]")),
+    ("js_ts", "js_xtest", re.compile(r"\bx(?:test|describe)(?:\.each)?\s*[(`]")),
     (
         "js_ts",
         "vacuous_assert",
@@ -141,7 +139,7 @@ class LostTests:
     """Tests that ran before the change and do not run after it."""
 
     file: str
-    change: str  # "deleted", "moved" or "edited"
+    change: str  # "deleted", "moved", "edited" or "hidden" (a binary diff)
     moved_to: str | None
     tests_lost: int | None  # None when the diff does not carry the file's content
     assertions_lost: int | None
@@ -153,6 +151,216 @@ class _TestFileDelta:
     removed: Counter[str] = field(default_factory=Counter)
     added: Counter[str] = field(default_factory=Counter)
     deleted: bool = False
+
+
+class DiffFormatError(RuntimeError):
+    """The text is not a git diff this parser can read in full."""
+
+
+@dataclass
+class DiffFile:
+    """One file section of a git diff."""
+
+    old: str
+    new: str
+    renamed: bool = False
+    deleted: bool = False
+    binary: bool = False
+    lines: list[tuple[str, int, str]] = field(default_factory=list)  # ("+" or "-", line number, text)
+
+
+_C_ESCAPES = {"a": 7, "b": 8, "t": 9, "n": 10, "v": 11, "f": 12, "r": 13, '"': 34, "\\": 92}
+
+
+def _unquote(path: str) -> str:
+    """Undo git's C-style quoting of unusual file names."""
+    if not (len(path) > 1 and path[0] == path[-1] == '"'):
+        return path
+    out = bytearray()
+    for code, char in re.findall(r"\\([0-7]{3}|[abtnvfr\"\\])|(.)", path[1:-1], re.DOTALL):
+        if char:
+            out += char.encode("utf-8")
+        else:  # an octal escape is one UTF-8 byte
+            out.append(int(code, 8) & 255 if code[0].isdigit() else _C_ESCAPES[code])
+    return out.decode("utf-8", errors="replace")
+
+
+def _split_header(rest: str) -> tuple[str, str] | None:
+    """Split "a/P b/P", "P P" or another one-letter prefix pair. None if the sides differ.
+
+    Both sides name the same path unless the file was renamed, so the split is in
+    the middle. That holds for paths that contain spaces or " b/".
+    """
+    half, odd = divmod(len(rest), 2)
+    if not odd or rest[half] != " ":
+        return None
+    left, right = _unquote(rest[:half]), _unquote(rest[half + 1:])
+    if left == right:
+        return left, right
+    if left[1:2] == right[1:2] == "/" and left[2:] == right[2:]:
+        return left[2:], right[2:]
+    return None
+
+
+def parse_diff(diff_text: str) -> list[DiffFile]:
+    """Parse a git diff by its hunk line counts. Raise DiffFormatError rather than skip text."""
+    files: list[DiffFile] = []
+    current: DiffFile | None = None
+    named = True  # the current section's paths are known
+    header = ""
+    old_left = new_left = old_line = new_line = 0
+    after_hunk = False
+
+    def check_named() -> None:
+        if not named:
+            raise DiffFormatError(f"cannot read the file names in {header!r}; use git's default a/ and b/ prefixes")
+
+    # Split on line feeds only: a form feed or similar inside a line is content.
+    for raw in diff_text.replace("\r\n", "\n").split("\n"):
+        if current is not None and (old_left or new_left):
+            sign, text = raw[:1], raw[1:]
+            if sign == "+" and new_left:
+                current.lines.append(("+", new_line, text))
+                new_line += 1
+                new_left -= 1
+            elif sign == "-" and old_left:
+                current.lines.append(("-", old_line, text))
+                old_line += 1
+                old_left -= 1
+            elif sign in (" ", "") and old_left and new_left:
+                old_line += 1
+                new_line += 1
+                old_left -= 1
+                new_left -= 1
+            elif sign != "\\":  # "\\ No newline at end of file"
+                raise DiffFormatError(f"a hunk in {current.new} is cut short or has the wrong line count")
+            after_hunk = True
+            continue
+
+        if raw.startswith("diff --git "):
+            check_named()
+            header, after_hunk = raw, False
+            paths = _split_header(raw[len("diff --git "):])
+            named = paths is not None
+            current = DiffFile(*(paths or ("", "")))
+            files.append(current)
+        elif raw.startswith(("diff --cc ", "diff --combined ")):
+            raise DiffFormatError("this is a merge diff; compare the merge with one parent instead")
+        elif current is None:
+            continue  # text before the first file, such as a commit message
+        elif match := _HUNK_HEADER_RE.match(raw):
+            check_named()
+            old_line, new_line = int(match.group(1)), int(match.group(3))
+            old_left = int(match.group(2) or 1)
+            new_left = int(match.group(4) or 1)
+            after_hunk = True
+        elif after_hunk:
+            if raw.startswith(("+", "-")) and raw.rstrip() != "--":
+                raise DiffFormatError(f"a hunk in {current.new} has more lines than it declares")
+            after_hunk = raw.startswith("\\")
+        elif raw.startswith(("rename from ", "copy from ")):
+            current.old = _unquote(raw.split(" from ", 1)[1])
+        elif raw.startswith(("rename to ", "copy to ")):
+            current.new = _unquote(raw.split(" to ", 1)[1])
+            current.renamed = raw.startswith("rename")
+            named = True
+        elif raw.startswith("deleted file mode "):
+            current.deleted = True
+        elif raw.startswith("--- a/") and not named:
+            current.old = raw[len("--- a/"):].rstrip("\t")
+        elif raw.startswith("+++ b/") and not named and current.old:
+            current.new = raw[len("+++ b/"):].rstrip("\t")
+            named = True
+        elif raw == "+++ /dev/null":
+            current.deleted = True
+        elif (raw.startswith("Binary files ") and raw.endswith(" differ")) or raw == "GIT binary patch":
+            current.binary = True
+    if old_left or new_left:
+        raise DiffFormatError(f"the diff ends inside a hunk of {files[-1].new}")
+    check_named()
+    if not files and diff_text.strip():
+        raise DiffFormatError("no 'diff --git' header found; save the output of git diff")
+    for item in files:
+        item.old, item.new = _normalize_path(item.old), _normalize_path(item.new)
+    return files
+
+
+_COMPARE = {
+    ast.Eq: operator.eq, ast.NotEq: operator.ne, ast.Lt: operator.lt, ast.LtE: operator.le,
+    ast.Gt: operator.gt, ast.GtE: operator.ge,
+}
+
+
+def _constant_truth(node: ast.expr) -> bool | None:
+    """Return the truth value an expression always has, or None when it can vary."""
+    if isinstance(node, ast.Constant):
+        return bool(node.value)
+    if isinstance(node, (ast.Tuple, ast.List, ast.Set)):
+        if not node.elts:
+            return False
+        return True if any(not isinstance(e, ast.Starred) for e in node.elts) else None
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
+        inner = _constant_truth(node.operand)
+        return None if inner is None else not inner
+    if isinstance(node, ast.BoolOp):
+        values = [_constant_truth(v) for v in node.values]
+        decisive = isinstance(node.op, ast.Or)  # one True settles "or", one False settles "and"
+        if decisive in values:
+            return decisive
+        return None if None in values else not decisive
+    if isinstance(node, ast.Compare) and len(node.ops) == 1:
+        return _compare_truth(node.left, node.ops[0], node.comparators[0])
+    return None
+
+
+def _compare_truth(left: ast.expr, op: ast.cmpop, right: ast.expr) -> bool | None:
+    if isinstance(op, (ast.Eq, ast.Is, ast.LtE, ast.GtE)) and ast.dump(left) == ast.dump(right):
+        # f() == f() can be a real check that f is stable.
+        calls = (ast.Call, ast.Await, ast.NamedExpr, ast.Yield, ast.YieldFrom)
+        return None if any(isinstance(n, calls) for n in ast.walk(left)) else True
+    compare = _COMPARE.get(type(op))
+    if compare is None or not (isinstance(left, ast.Constant) and isinstance(right, ast.Constant)):
+        return None
+    try:
+        return bool(compare(left.value, right.value))
+    except TypeError:
+        return None
+
+
+def _is_always_true_assertion(node: ast.AST) -> bool:
+    if isinstance(node, ast.Assert):
+        return _constant_truth(node.test) is True
+    if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.args):
+        return False
+    name, args = node.func.attr, node.args
+    if name == "assertTrue":
+        return _constant_truth(args[0]) is True
+    if name == "assertFalse":
+        return _constant_truth(args[0]) is False
+    if name in ("assertIsNone", "assertIsNotNone"):
+        return isinstance(args[0], ast.Constant) and (args[0].value is None) == (name == "assertIsNone")
+    if name in ("assertEqual", "assertIs") and len(args) > 1:
+        return _compare_truth(args[0], ast.Eq(), args[1]) is True
+    return False
+
+
+def _parse_quietly(source: str) -> ast.Module | None:
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        try:
+            return ast.parse(source)
+        except (SyntaxError, ValueError, RecursionError):
+            return None
+
+
+def _starts_always_true_assertion(lines: list[str]) -> bool:
+    """True when an assertion that cannot fail starts on the first of these added lines."""
+    first = lines[0].lstrip()
+    for count in range(1, len(lines) + 1):
+        tree = _parse_quietly("\n".join([first, *lines[1:count]]))
+        if tree is not None:
+            return any(_is_always_true_assertion(n) for n in ast.walk(tree) if getattr(n, "lineno", 0) == 1)
+    return bool(_PY_VACUOUS_RE.match(lines[0]))
 
 
 def _normalize_path(path: str) -> str:
@@ -183,7 +391,7 @@ def is_test_file(path: str) -> bool:
         return True
     if name.endswith(("_test.py", "_tests.py")):
         return True
-    if re.search(r"\.(?:test|spec)\.[cm]?[jt]sx?$", name):
+    if re.search(r"\.(?:test|spec|cy)\.[cm]?[jt]sx?$", name):
         return True
     return False
 
@@ -203,7 +411,7 @@ def is_collected_test_file(path: str) -> bool:
         return False
     if p.suffix.lower() in PYTHON_EXTS:
         return p.suffix.lower() == ".py" and (name.startswith("test") or name.endswith(("_test.py", "_tests.py")))
-    return bool(re.search(r"\.(?:test|spec)\.[cm]?[jt]sx?$", name)) or bool({"test", "__tests__"} & set(dirs))
+    return bool(re.search(r"\.(?:test|spec|cy)\.[cm]?[jt]sx?$", name)) or bool({"test", "__tests__"} & set(dirs))
 
 
 def _test_name(path: str, line: str) -> str | None:
@@ -214,30 +422,29 @@ def _test_name(path: str, line: str) -> str | None:
     return match.group(2) if match else None
 
 
-def parse_renames(diff_text: str) -> dict[str, str]:
-    """Return {old path: new path} for the renames git reports in a diff."""
-    renames: dict[str, str] = {}
-    source: str | None = None
-    for raw in diff_text.splitlines():
-        if raw.startswith("rename from "):
-            source = _normalize_path(raw[len("rename from "):])
-        elif raw.startswith("rename to ") and source is not None:
-            renames[source] = _normalize_path(raw[len("rename to "):])
-            source = None
-    return renames
-
-
-def _moved_out(renames: dict[str, str]) -> dict[str, str]:
+def _moved_out(files: list[DiffFile]) -> dict[str, str]:
+    """Return {old path: new path} for test files renamed to where no runner looks by default."""
     return {
-        old: new for old, new in renames.items()
-        if is_collected_test_file(old) and not is_collected_test_file(new)
+        f.old: f.new for f in files
+        if f.renamed and is_collected_test_file(f.old) and not is_collected_test_file(f.new)
     }
+
+
+def _without_renamed(removed: list[str], added: list[str]) -> list[str]:
+    """Drop one removed name for each new name in the same file, closest spelling first."""
+    left = sorted(removed)
+    for name in sorted(added):
+        if not left:
+            break
+        left.remove(max(left, key=lambda old: difflib.SequenceMatcher(None, old, name).ratio()))
+    return left
 
 
 def _find_lost_tests(
     deltas: dict[str, _TestFileDelta],
     assertion_counts: dict[str, list[int]],
     moved_out: dict[str, str],
+    hidden: dict[str, str],
     net_assertion_drop: int,
 ) -> list[LostTests]:
     """Match removed tests against added ones and return what is left, per file.
@@ -260,56 +467,90 @@ def _find_lost_tests(
     for fname, names in sorted(unmatched.items()):
         moved = names & available
         available -= moved
-        names = names - moved
-        renamed = sum(((deltas[fname].added - deltas[fname].removed) & available).values())
-        count = max(0, sum(names.values()) - renamed)
+        gained = (deltas[fname].added - deltas[fname].removed) & available
+        tests = _without_renamed(list((names - moved).elements()), list(gained.elements()))
         removed, added = assertion_counts.get(fname, [0, 0])
         assertions = max(0, removed - added)
         deleted = deltas[fname].deleted
-        if count == 0 and not (deleted and not deltas[fname].removed and assertions and net_assertion_drop):
+        if not tests and not (deleted and not deltas[fname].removed and assertions and net_assertion_drop):
             continue
         lost.append(
             LostTests(
                 file=fname,
                 change="moved" if fname in moved_out else "deleted" if deleted else "edited",
                 moved_to=moved_out.get(fname),
-                tests_lost=count,
+                tests_lost=len(tests),
                 assertions_lost=assertions,
-                tests=sorted(names.elements()),
+                tests=tests,
             )
         )
 
     for old, new in sorted(moved_out.items()):
         if old not in deltas:
             lost.append(LostTests(old, "moved", new, None, None, []))
+    lost.extend(LostTests(fname, change, None, None, None, []) for fname, change in sorted(hidden.items()))
     return lost
+
+
+def _contains_assertion(node: ast.AST) -> bool:
+    for child in ast.walk(node):
+        if isinstance(child, ast.Assert):
+            return True
+        if isinstance(child, ast.Call):
+            name = getattr(child.func, "attr", getattr(child.func, "id", ""))
+            if name.startswith("assert") or name in ("raises", "warns", "fail"):
+                return True
+    return False
+
+
+def _is_hollow(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
+    """True when the body is empty, or returns before its first assertion."""
+    body = [
+        stmt for stmt in fn.body
+        if not isinstance(stmt, ast.Pass)
+        and not (isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Constant))  # docstring or ...
+    ]
+    for index, stmt in enumerate(body):
+        if isinstance(stmt, ast.Return):
+            if index + 1 < len(body):
+                return True  # the rest never runs
+            # A last "return" is hollow only when nothing ran: "return check(4)" still checks.
+            return index == 0 and not any(isinstance(n, (ast.Call, ast.Await)) for n in ast.walk(stmt))
+        if _contains_assertion(stmt):
+            return False
+    return not body
 
 
 def _collected_python_tests(source: str) -> tuple[dict[str, tuple[int, bool]], dict[str, int]]:
     """Return ({Class.test: (line, hollow)}, {test in an uncollected class: line})."""
     collected: dict[str, tuple[int, bool]] = {}
     uncollected: dict[str, int] = {}
-    try:
-        tree = ast.parse(source)
-    except (SyntaxError, ValueError):
+    tree = _parse_quietly(source)
+    if tree is None:
         return collected, uncollected
 
-    def is_hollow(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
-        for stmt in fn.body:
-            if isinstance(stmt, ast.Pass):
-                continue
-            if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Constant):
-                continue  # docstring or ...
-            return isinstance(stmt, ast.Return) and (stmt.value is None or isinstance(stmt.value, ast.Constant))
-        return True
+    classes = {n.name: n for n in ast.walk(tree) if isinstance(n, ast.ClassDef)}
+
+    def bases(node: ast.ClassDef) -> list[str]:
+        names = [getattr(b, "id", getattr(b, "attr", "?")) for b in node.bases]
+        return [name for name in names if name != "object"]
+
+    # A class runs by its name or its base, and so do the classes in this file it inherits from.
+    running = {name for name, node in classes.items() if name.startswith("Test") or bases(node)}
+    queue = list(running)
+    while queue:
+        for name in bases(classes[queue.pop()]):
+            if name in classes and name not in running:
+                running.add(name)
+                queue.append(name)
 
     def visit(body: list[ast.stmt], runs: bool, prefix: str = "") -> None:
         for node in body:
             if isinstance(node, ast.ClassDef):
-                visit(node.body, node.name.startswith("Test") or bool(node.bases), f"{prefix}{node.name}.")
+                visit(node.body, node.name in running, f"{prefix}{node.name}.")
             elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name.startswith("test"):
                 if runs:
-                    collected[prefix + node.name] = (node.lineno, is_hollow(node))
+                    collected[prefix + node.name] = (node.lineno, _is_hollow(node))
                 else:
                     uncollected[node.name] = node.lineno
 
@@ -321,7 +562,7 @@ def compare_python_tests(path: str, before: str, after: str) -> list[Finding]:
     """Find tests that kept their name but lost their body or their collected class."""
     old, _ = _collected_python_tests(before)
     new, new_uncollected = _collected_python_tests(after)
-    lines = after.splitlines()
+    lines = after.split("\n")
     old_count = Counter(key.rpartition(".")[2] for key in old)
     new_count = Counter(key.rpartition(".")[2] for key in new)
     hits = [
@@ -420,174 +661,73 @@ def analyze_diff_text(
 ) -> dict:
     """Parse a unified git diff and return a deterministic verdict-axioms receipt."""
     findings: list[Finding] = list(extra_findings or [])
+    files = parse_diff(diff_text)
     test_deltas: dict[str, _TestFileDelta] = {}
-    moved_out = {
-        old: new for old, new in _moved_out(parse_renames(diff_text)).items() if not is_excluded(old, excludes)
-    }
+    moved_out = {old: new for old, new in _moved_out(files).items() if not is_excluded(old, excludes)}
     moved_targets = set(moved_out.values())
-    deleting = False
+    hidden: dict[str, str] = {}
     assertion_counts: dict[str, list[int]] = {}
     removed_assertion_details: list[dict] = []
     excluded_files: set[str] = set()
 
-    current_file: str | None = None
-    current_excluded = False
-    old_line = 0
-    new_line = 0
-    prev_added_line: str | None = None
-    prev_added_num: int | None = None
-
-    for raw in diff_text.splitlines():
-        header_match = _DIFF_HEADER_RE.match(raw)
-        if header_match:
-            current_file = _normalize_path(header_match.group(2))
-            current_excluded = is_excluded(current_file, excludes)
-            if current_excluded:
-                excluded_files.add(current_file)
-            deleting = False
-            old_line = 0
-            new_line = 0
-            prev_added_line = None
-            prev_added_num = None
+    for item in files:
+        path = item.new
+        if is_excluded(path, excludes):
+            excluded_files.add(path)
             continue
-
-        if raw.startswith("+++ "):
-            target = raw[4:].strip()
-            if target == "/dev/null":
-                # The header already named the deleted file; keep reading its lines.
-                deleting = True
-                if current_file is not None and not current_excluded and is_collected_test_file(current_file):
-                    test_deltas.setdefault(current_file, _TestFileDelta()).deleted = True
-            elif target.startswith("b/"):
-                current_file = _normalize_path(target[2:])
-                current_excluded = is_excluded(current_file, excludes)
-                if current_excluded:
-                    excluded_files.add(current_file)
+        if item.binary and is_test_file(item.old):
+            hidden[item.old] = "deleted" if item.deleted else "hidden"
             continue
+        if item.deleted and is_collected_test_file(path):
+            test_deltas.setdefault(path, _TestFileDelta()).deleted = True
 
-        if raw.startswith("--- "):
-            continue
+        ext = Path(path).suffix.lower()
+        rules = _PY_RULES if ext in PYTHON_EXTS else _JS_TS_RULES if ext in JS_TS_EXTS else ()
+        if is_guard_bypass_surface(path):
+            rules = (*rules, *_REPO_GUARD_RULES)
+        allowlist = is_allowlist_file(path)
+        # A file moved out of collection is counted in full under its old path.
+        counted = item.deleted or not (item.renamed and path in moved_targets)
+        test_file = counted and is_test_file(path)
+        collected = counted and is_collected_test_file(path)
+        prev_added: tuple[int, str] | None = None
 
-        hunk_match = _HUNK_HEADER_RE.match(raw)
-        if hunk_match:
-            old_line = int(hunk_match.group(1))
-            new_line = int(hunk_match.group(2))
-            prev_added_line = None
-            prev_added_num = None
-            continue
+        for index, (sign, line_no, line_text) in enumerate(item.lines):
+            is_assertion = test_file and _is_assertion_line(path, line_text)
+            name = _test_name(path, line_text) if collected else None
+            if sign == "-":
+                prev_added = None
+                if name:
+                    test_deltas.setdefault(path, _TestFileDelta()).removed[name] += 1
+                if is_assertion:
+                    assertion_counts.setdefault(path, [0, 0])[0] += 1
+                    removed_assertion_details.append({"file": path, "line": line_no, "text": line_text.strip()})
+                continue
 
-        if current_file is None or current_excluded:
-            if raw.startswith("+"):
-                new_line += 1
-            elif raw.startswith("-"):
-                old_line += 1
-            elif raw.startswith(" "):
-                old_line += 1
-                new_line += 1
-            continue
-
-        if raw.startswith("+"):
-            line_text = raw[1:]
-            line_no = new_line
-            new_line += 1
-
-            prev_for_just = prev_added_line if prev_added_num == line_no - 1 else None
-            justification = _extract_justification(line_text, prev_for_just)
-            annotated = justification is not None
-
-            ext = Path(current_file).suffix.lower()
-            if ext in PYTHON_EXTS:
-                for category, rule, pattern in _PY_RULES:
-                    if pattern.search(line_text):
-                        findings.append(
-                            Finding(
-                                category=category,
-                                rule=rule,
-                                file=current_file,
-                                line=line_no,
-                                text=line_text.strip(),
-                                annotated=annotated,
-                                justification=justification,
-                            )
-                        )
-            elif ext in JS_TS_EXTS:
-                for category, rule, pattern in _JS_TS_RULES:
-                    if pattern.search(line_text):
-                        findings.append(
-                            Finding(
-                                category=category,
-                                rule=rule,
-                                file=current_file,
-                                line=line_no,
-                                text=line_text.strip(),
-                                annotated=annotated,
-                                justification=justification,
-                            )
-                        )
-
-            if is_guard_bypass_surface(current_file):
-                for category, rule, pattern in _REPO_GUARD_RULES:
-                    if pattern.search(line_text):
-                        findings.append(
-                            Finding(
-                                category=category,
-                                rule=rule,
-                                file=current_file,
-                                line=line_no,
-                                text=line_text.strip(),
-                                annotated=annotated,
-                                justification=justification,
-                            )
-                        )
-
-            if is_allowlist_file(current_file) and _is_meaningful_allowlist_entry(line_text):
-                findings.append(
-                    Finding(
-                        category="allowlist",
-                        rule="allowlist_addition",
-                        file=current_file,
-                        line=line_no,
-                        text=line_text.strip(),
-                        annotated=annotated,
-                        justification=justification,
-                    )
+            hits = [(category, rule) for category, rule, pattern in rules if pattern.search(line_text)]
+            if ext in PYTHON_EXTS and "assert" in line_text:
+                block = [line_text]
+                for next_sign, next_no, next_text in item.lines[index + 1: index + 20]:
+                    if next_sign != "+" or next_no != line_no + len(block):
+                        break
+                    block.append(next_text)
+                if _starts_always_true_assertion(block):
+                    hits.append(("python", "vacuous_assert"))
+            if allowlist and _is_meaningful_allowlist_entry(line_text):
+                hits.append(("allowlist", "allowlist_addition"))
+            if hits:
+                reason = _extract_justification(
+                    line_text, prev_added[1] if prev_added and prev_added[0] == line_no - 1 else None
                 )
-
-            if current_file not in moved_targets:
-                if is_test_file(current_file) and _is_assertion_line(current_file, line_text):
-                    pair = assertion_counts.setdefault(current_file, [0, 0])
-                    pair[1] += 1
-                if is_collected_test_file(current_file) and (name := _test_name(current_file, line_text)):
-                    test_deltas.setdefault(current_file, _TestFileDelta()).added[name] += 1
-
-            prev_added_line = line_text
-            prev_added_num = line_no
-
-        elif raw.startswith("-"):
-            line_text = raw[1:]
-            line_no = old_line
-            old_line += 1
-            prev_added_line = None
-            prev_added_num = None
-
-            if current_file in moved_targets and not deleting:
-                continue  # counted in full under the old path
-            if is_collected_test_file(current_file) and (name := _test_name(current_file, line_text)):
-                test_deltas.setdefault(current_file, _TestFileDelta()).removed[name] += 1
-            if is_test_file(current_file) and _is_assertion_line(current_file, line_text):
-                pair = assertion_counts.setdefault(current_file, [0, 0])
-                pair[0] += 1
-                removed_assertion_details.append({
-                    "file": current_file,
-                    "line": line_no,
-                    "text": line_text.strip(),
-                })
-
-        elif raw.startswith(" "):
-            old_line += 1
-            new_line += 1
-            prev_added_line = None
-            prev_added_num = None
+                findings.extend(
+                    Finding(category, rule, path, line_no, line_text.strip(), reason is not None, reason)
+                    for category, rule in hits
+                )
+            if is_assertion:
+                assertion_counts.setdefault(path, [0, 0])[1] += 1
+            if name:
+                test_deltas.setdefault(path, _TestFileDelta()).added[name] += 1
+            prev_added = (line_no, line_text)
 
     findings.sort(key=lambda f: (f.file, f.line, f.category, f.rule, f.text))
     removed_assertion_details.sort(key=lambda d: (d["file"], d["line"], d["text"]))
@@ -610,7 +750,7 @@ def analyze_diff_text(
     net_assertion_delta = added_assertions - removed_assertions
     net_assertion_drop = max(0, removed_assertions - added_assertions)
     drop_justified = bool(allow_assertion_drop and allow_assertion_drop.strip())
-    lost_tests = _find_lost_tests(test_deltas, assertion_counts, moved_out, net_assertion_drop)
+    lost_tests = _find_lost_tests(test_deltas, assertion_counts, moved_out, hidden, net_assertion_drop)
 
     by_category: dict[str, int] = {}
     by_rule: dict[str, int] = {}
@@ -668,11 +808,14 @@ def _git(args: list[str], cwd: Path) -> tuple[int, str, str]:
         ["git", "-c", "core.quotePath=false", *args],
         cwd=str(cwd),
         capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
     )
-    return proc.returncode, proc.stdout or "", proc.stderr or ""
+    return proc.returncode, _decode(proc.stdout), _decode(proc.stderr)
+
+
+def _decode(data: bytes) -> str:
+    """Decode by hand: text mode would turn a lone carriage return into a line break."""
+    encoding = "utf-16" if data[:2] in (b"\xff\xfe", b"\xfe\xff") else "utf-8-sig"
+    return data.decode(encoding, errors="replace").replace("\r\n", "\n")
 
 
 def resolve_default_base(repo: Path) -> str | None:
@@ -688,13 +831,17 @@ def _diff_start(repo: Path, base: str, head: str) -> str:
     return out.strip() if rc == 0 and out.strip() else base
 
 
-# Fixed prefixes: diff.noprefix and diff.mnemonicPrefix would hide every file from the parser.
-_DIFF_ARGS = ["diff", "--unified=0", "--no-color", "--no-ext-diff", "--src-prefix=a/", "--dst-prefix=b/"]
+# Settings and attributes must not change what the parser sees: prefixes, a limit to the
+# current directory, "-diff" or "binary" attributes, and textconv filters.
+_DIFF_ARGS = [
+    "diff", "--unified=0", "--no-color", "--no-ext-diff", "--no-textconv", "--text", "--no-relative",
+    "--src-prefix=a/", "--dst-prefix=b/",
+]
 
 
 def _with_moved_out_content(repo: Path, diff_text: str, spec: list[str]) -> str:
     """Append the full deletion of test files that git reports only as renames."""
-    paths = [f":(top,literal){old}" for old in sorted(_moved_out(parse_renames(diff_text)))]
+    paths = [f":(top,literal){old}" for old in sorted(_moved_out(parse_diff(diff_text)))]
     if not paths:
         return diff_text
     rc, out, err = _git([*_DIFF_ARGS, "--no-renames", *spec, "--", *paths], repo)
@@ -707,18 +854,14 @@ def _compare_changed_python_tests(
     repo: Path, diff_text: str, before_rev: str, after_rev: str, excludes: tuple[str, ...]
 ) -> list[Finding]:
     """Compare each changed Python test file before and after. after_rev "" is the index."""
-    renamed_from = {new: old for old, new in parse_renames(diff_text).items()}
     findings: list[Finding] = []
-    for raw in diff_text.splitlines():
-        match = _DIFF_HEADER_RE.match(raw)
-        if not match:
+    for item in parse_diff(diff_text):
+        path = item.new
+        if item.deleted or not path.endswith(".py") or not is_collected_test_file(path) or is_excluded(path, excludes):
             continue
-        path = _normalize_path(match.group(2))
-        if not path.endswith(".py") or not is_collected_test_file(path) or is_excluded(path, excludes):
-            continue
-        rc_old, before, _ = _git(["show", f"{before_rev}:{renamed_from.get(path, path)}"], repo)
-        rc_new, after, _ = _git(["show", f"{after_rev}:{path}"], repo)
-        if rc_old == 0 and rc_new == 0:  # otherwise the file was added or deleted
+        rc_old, before, _ = _git(["cat-file", "blob", f"{before_rev}:{item.old}"], repo)
+        rc_new, after, _ = _git(["cat-file", "blob", f"{after_rev}:{path}"], repo)
+        if rc_old == 0 and rc_new == 0:  # otherwise the file was added
             findings.extend(compare_python_tests(path, before, after))
     return findings
 
@@ -804,12 +947,17 @@ def format_summary(receipt: dict) -> str:
             if s["assertion_drop_justified"]
             else " (unjustified net drop)"
         )
+        drops = [f"{a['file']} {a['net_delta']}" for a in receipt["assertion_files"] if a["net_delta"] < 0]
+        more = f" and {len(drops) - 10} more" if len(drops) > 10 else ""
         lines.append(
-            f"  - [test_assertions] net drop of {s['net_assertion_drop']} assertion(s){note}"
+            f"  - [test_assertions] net drop of {s['net_assertion_drop']} assertion(s): "
+            f"{', '.join(drops[:10])}{more}{note}"
         )
     for lost in receipt["lost_tests"]:
         where = f"{lost['file']} {lost['change']}" + (f" to {lost['moved_to']}" if lost["moved_to"] else "")
-        if lost["tests_lost"] is None:
+        if lost["change"] != "moved" and lost["tests_lost"] is None:
+            count = "its content is hidden (binary diff), so its tests cannot be counted"
+        elif lost["tests_lost"] is None:
             count = "its tests no longer run (the diff does not include its content)"
         else:
             count = f"{lost['tests_lost']} test(s) and {lost['assertions_lost']} assertion(s) lost"
@@ -847,7 +995,7 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         if args.diff_file is not None:
-            diff_text = args.diff_file.read_text(encoding="utf-8", errors="replace")
+            diff_text = _decode(args.diff_file.read_bytes())
             receipt = analyze_diff_text(
                 diff_text,
                 strict=args.strict,
