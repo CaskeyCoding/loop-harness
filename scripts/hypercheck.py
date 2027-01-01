@@ -830,6 +830,17 @@ def _k03_buggy(values: list[float]) -> float:
     return round(total, 2)
 
 
+def _k03_first_element_weighted(values: list[float]) -> float:
+    if not values:
+        return 0.0
+    # Add left to right by hand: from Python 3.12, sum() compensates float
+    # rounding, which would hide the order dependence this mutant plants.
+    total = 0.0
+    for val in values:
+        total += val
+    return round(values[0] * 0.0 + total, 2)
+
+
 def _k03_fixed(values: list[float]) -> float:
     total = sum((Decimal(str(val)) for val in values), Decimal("0"))
     return float(round(total, 2))
@@ -1284,10 +1295,7 @@ def build_benchmark_kernels() -> tuple[KernelBenchmarkSpec, ...]:
             hypercheck_fn=_k03_hypercheck,
             mutants=(
                 ("naive_float_sum", _k03_buggy),
-                (
-                    "first_element_weighted",
-                    lambda xs: round(xs[0] * 0.0 + sum(xs), 2) if xs else 0.0,
-                ),
+                ("first_element_weighted", _k03_first_element_weighted),
             ),
         ),
         KernelBenchmarkSpec(
