@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "loop-harness"
-version = "1.2.0"
+dynamic = ["version"]
 description = "Stdlib-only verification scripts and agent-loop backlog harness"
 readme = "README.md"
 license = { file = "LICENSE" }
@@ -20,6 +20,9 @@ Repository = "https://github.com/CaskeyCoding/loop-harness"
 loop-harness = "loop_harness.cli:main"
 pareto-evolve = "loop_harness.cli:pareto_evolve_main"
 cache-axioms = "loop_harness.cli:cache_axioms_main"
+
+[tool.setuptools.dynamic]
+version = { attr = "loop_harness.__version__" }
 
 [tool.setuptools]
 packages = ["loop_harness", "loop_harness._scripts"]

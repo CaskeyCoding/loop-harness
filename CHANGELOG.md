@@ -5,6 +5,12 @@ release 1.2.0 adds the `drain` skill; the schema remains 1.1.1. Generated
 `BACKLOG.md` files pin the schema version, not the repository release.
 Schema changes follow semver.
 
+## 1.4.1, unreleased
+
+- `hypercheck --benchmark` works on Python 3.12 and later. One seeded mutant relied on `sum()` rounding floats in order; Python 3.12 made `sum()` compensate for that, so the mutant survived and the benchmark raised `AdequacyError`. The mutant now adds left to right itself. The test and its thresholds are unchanged.
+- `loop-harness --version` and the package metadata report the release version. Release 1.4.0 reported 1.2.0. The version now has one source, `loop_harness/__init__.py`.
+- CI runs the unit tests on Python 3.11 and 3.14 for every pull request and push to `master`.
+
 ## 1.2.0, 2026-10-10
 
 - New `drain` skill (`drain/SKILL.md`): one iteration of the loop as a skill. Reads the file, runs the freshness check, picks by the protocol, works the item in its own repo, verifies, sets `in_review` (or `review`), and stops with a four-part closing message. Investigate items append draft children instead of code. Blocks with one question and two answers rather than guessing. Proven on a four-repo scratch project: a build item drained and set to review; a run with nothing eligible said so and stopped; the next item drained after the human merged the first.
