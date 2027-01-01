@@ -5,6 +5,17 @@ since 2026-10-10; releases after that do not change it. Generated `BACKLOG.md`
 files pin the schema version, not the repository release. Schema changes follow
 semver.
 
+## 1.4.2, unreleased
+
+`verdict-axioms --strict` reported clean when a whole test file was deleted. This release fixes that and the related cases below. A branch that passed 1.4.1 can fail 1.4.2.
+
+- Lost tests are flagged, with the file and the number of tests and assertions lost: a test file deleted, emptied, or renamed or moved to where a runner does not collect it by default; and a test deleted, renamed without its `test` prefix, or moved to a file that is not collected. Renaming or moving a test that is still collected stays clean.
+- New Python findings: `hollow_test`, a test whose body became `pass`, `...` or an immediate `return`; and `uncollected_class`, tests whose class lost its `Test` prefix. Both compare the two versions of the file, so they need git and do not run with `--diff-file`.
+- `vacuous_assert` also matches `assert 1`, `self.assertTrue(True)` and similar in Python, and `expect(true).toBe(true)` and `assert(true)` in JavaScript and TypeScript.
+- With `diff.noprefix` or `diff.mnemonicPrefix` set in git, the audit read no files and always reported clean. It now sets its own prefixes. File names with non-ASCII characters are read too.
+- Paths that start with a dot keep it, so guard bypasses in `.husky/` and `.githooks/` are seen.
+- `--allow-assertion-drop` also accepts lost tests. The JSON receipt gains `lost_tests`; no field was removed.
+
 ## 1.4.1, 2027-01-01
 
 - `hypercheck --benchmark` works on Python 3.12 and later. One seeded mutant relied on `sum()` rounding floats in order; Python 3.12 made `sum()` compensate for that, so the mutant survived and the benchmark raised `AdequacyError`. The mutant now adds left to right itself. The test and its thresholds are unchanged.

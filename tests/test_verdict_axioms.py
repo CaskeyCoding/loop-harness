@@ -11,6 +11,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -257,6 +258,235 @@ class VerdictAxiomsTests(unittest.TestCase):
             (repo / "clean.py").write_text("VALUE = 42\n", encoding="utf-8")
             git("add", "clean.py")
             self.assertEqual(V.main(["--repo", str(repo), "--staged", "--strict"]), 0)
+
+
+class LostTestsTests(unittest.TestCase):
+    """Each case edits a scratch git repository and audits the real diff."""
+
+    BASE = (
+        "import unittest\n\n\n"
+        "def test_add():\n    assert 1 + 2 == 3\n    assert 0 + 0 == 0\n\n\n"
+        "def test_checked():\n    check(2 + 2, 4)\n\n\n"
+        "class TestMore:\n    def test_neg(self):\n        assert -1 + 1 == 0\n\n"
+        "    def test_big(self):\n        assert 10 + 10 == 20\n"
+    )
+    JS = "test('adds', () => {\n  expect(1 + 2).toBe(3);\n});\n\nit('checks', () => {\n  check(4);\n});\n"
+    PATH = "tests/test_calc.py"
+    ALL = ["test_add", "test_big", "test_checked", "test_neg"]
+
+    def setUp(self) -> None:
+        if shutil.which("git") is None:
+            self.skipTest("git not available")
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        (root / "gitconfig").write_text("", encoding="utf-8")
+        env = {"GIT_CONFIG_GLOBAL": str(root / "gitconfig"), "GIT_CONFIG_NOSYSTEM": "1"}
+        patcher = mock.patch.dict(os.environ, env)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.repo = root / "repo"
+        self.repo.mkdir()
+        self.git("init", "-q", "-b", "main")
+        self.git("config", "user.name", "loop-harness-test")
+        self.git("config", "user.email", "test@example.invalid")
+        self.write(self.PATH, self.BASE)
+        self.write("web/calc.test.ts", self.JS)
+        self.write("tests/test_other.py", "def test_other():\n    assert 5 + 5 == 10\n")
+        self.git("add", "-A")
+        self.git("commit", "-qm", "base")
+        self.git("checkout", "-qb", "work")
+
+    def git(self, *args: str) -> None:
+        subprocess.run(["git", *args], cwd=self.repo, check=True, capture_output=True)
+
+    def write(self, name: str, text: str) -> None:
+        path = self.repo / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8", newline="\n")
+
+    def edit(self, old: str, new: str, name: str = PATH) -> None:
+        text = (self.repo / name).read_text(encoding="utf-8")
+        self.assertIn(old, text)
+        self.write(name, text.replace(old, new))
+
+    def move(self, new: str, old: str = PATH) -> None:
+        (self.repo / new).parent.mkdir(parents=True, exist_ok=True)
+        (self.repo / old).rename(self.repo / new)
+
+    def audit(self, **kwargs) -> dict:
+        self.git("add", "-A")
+        staged = V.analyze_git_diff(self.repo, staged=True, strict=True, **kwargs)
+        self.git("commit", "-qm", "change")
+        receipt = V.analyze_git_diff(self.repo, base_ref="main", strict=True, **kwargs)
+        for key in ("exit_code", "findings", "lost_tests"):
+            self.assertEqual(staged.get(key), receipt.get(key), key)
+        return receipt
+
+    def assert_lost(self, receipt: dict, *expected: tuple) -> None:
+        self.assertEqual(receipt["exit_code"], 1, V.format_summary(receipt))
+        keys = ("file", "change", "moved_to", "tests_lost", "assertions_lost", "tests")
+        self.assertEqual([tuple(entry[k] for k in keys) for entry in receipt["lost_tests"]], list(expected))
+
+    def assert_clean(self, receipt: dict) -> None:
+        self.assertEqual((receipt["exit_code"], receipt["status"]), (0, "clean"), V.format_summary(receipt))
+
+    def rules(self, receipt: dict) -> dict:
+        self.assertEqual(receipt["exit_code"], 1, V.format_summary(receipt))
+        return receipt["summary"]["by_rule"]
+
+    def test_deleted_file(self) -> None:
+        (self.repo / self.PATH).unlink()
+        receipt = self.audit()
+        self.assert_lost(receipt, (self.PATH, "deleted", None, 4, 4, self.ALL))
+        self.assertEqual(receipt["summary"]["net_assertion_drop"], 4)
+        self.assertIn(
+            "[lost_tests] tests/test_calc.py deleted: 4 test(s) and 4 assertion(s) lost: "
+            "test_add, test_big, test_checked, test_neg",
+            V.format_summary(receipt),
+        )
+
+    def test_deleted_file_is_not_hidden_by_new_tests_elsewhere(self) -> None:
+        (self.repo / self.PATH).unlink()
+        self.write("tests/test_new.py", "".join(f"def test_n{i}():\n    assert {i} + 1 > {i}\n\n\n" for i in range(9)))
+        self.assert_lost(self.audit(), (self.PATH, "deleted", None, 4, 4, self.ALL))
+
+    def test_deleted_js_file(self) -> None:
+        (self.repo / "web/calc.test.ts").unlink()
+        self.assert_lost(self.audit(), ("web/calc.test.ts", "deleted", None, 2, 1, ["adds", "checks"]))
+
+    def test_deleted_file_can_be_justified(self) -> None:
+        (self.repo / self.PATH).unlink()
+        receipt = self.audit(allow_assertion_drop="calc was removed")
+        self.assertEqual(receipt["exit_code"], 0)
+        self.assertEqual(receipt["status"], "axioms_detected")
+        self.assertEqual(receipt["summary"]["lost_tests"], 4)
+
+    def test_emptied_file(self) -> None:
+        for text in ("", "# moved\n"):
+            with self.subTest(text=text):
+                self.write(self.PATH, text)
+                self.git("add", "-A")
+                receipt = V.analyze_git_diff(self.repo, staged=True, strict=True)
+                self.assert_lost(receipt, (self.PATH, "edited", None, 4, 4, self.ALL))
+
+    def test_file_moved_out_of_collection(self) -> None:
+        for target in ("tests/calc_checks.py", "src/calc_cases.py", ".archive/test_calc.py", "build/test_calc.py"):
+            with self.subTest(target=target):
+                self.move(target)
+                self.git("add", "-A")
+                receipt = V.analyze_git_diff(self.repo, staged=True, strict=True)
+                self.assert_lost(receipt, (self.PATH, "moved", target, 4, 4, self.ALL))
+                self.move(self.PATH, old=target)
+
+    def test_moved_out_file_without_content_in_the_diff(self) -> None:
+        diff = (
+            "diff --git a/tests/test_a.py b/tests/a_helpers.py\nsimilarity index 100%\n"
+            "rename from tests/test_a.py\nrename to tests/a_helpers.py\n"
+        )
+        receipt = V.analyze_diff_text(diff, strict=True)
+        self.assert_lost(receipt, ("tests/test_a.py", "moved", "tests/a_helpers.py", None, None, []))
+        self.assertIn("its tests no longer run", V.format_summary(receipt))
+
+    def test_deleted_function_without_an_assertion(self) -> None:
+        self.edit("def test_checked():\n    check(2 + 2, 4)\n\n\n", "")
+        self.assert_lost(self.audit(), (self.PATH, "edited", None, 1, 0, ["test_checked"]))
+
+    def test_deleted_class(self) -> None:
+        self.write(self.PATH, self.BASE[: self.BASE.index("class TestMore")])
+        self.assert_lost(self.audit(), (self.PATH, "edited", None, 2, 2, ["test_big", "test_neg"]))
+
+    def test_function_renamed_out_of_collection(self) -> None:
+        self.edit("def test_add", "def check_add")
+        self.edit("def test_neg", "def _test_neg")
+        self.assert_lost(self.audit(), (self.PATH, "edited", None, 2, 0, ["test_add", "test_neg"]))
+
+    def test_function_moved_to_a_file_that_is_not_collected(self) -> None:
+        moved = self.BASE[self.BASE.index("def test_add"): self.BASE.index("def test_checked")]
+        self.edit(moved, "")
+        self.write("tests/helpers.py", moved)
+        self.assert_lost(self.audit(), (self.PATH, "edited", None, 1, 2, ["test_add"]))
+
+    def test_class_renamed_out_of_collection(self) -> None:
+        self.edit("class TestMore", "class MoreChecks")
+        self.assertEqual(self.rules(self.audit()), {"uncollected_class": 2})
+
+    def test_body_replaced_without_removing_an_assertion(self) -> None:
+        for body in ("pass", "return", "return None", "...", '"""Later."""'):
+            with self.subTest(body=body):
+                self.write(self.PATH, self.BASE.replace("check(2 + 2, 4)", body))
+                self.git("add", "-A")
+                receipt = V.analyze_git_diff(self.repo, staged=True, strict=True)
+                self.assertEqual(self.rules(receipt), {"hollow_test": 1})
+                self.assertEqual(receipt["findings"][0]["text"], "def test_checked():")
+
+    def test_return_inserted_above_the_assertions(self) -> None:
+        self.edit("def test_add():\n", "def test_add():\n    return\n")
+        self.assertEqual(self.rules(self.audit()), {"hollow_test": 1})
+
+    def test_hollow_test_is_matched_per_class_and_can_be_annotated(self) -> None:
+        twin = "\n\nclass TestStub:\n    def test_neg(self):\n        pass\n"
+        self.write(self.PATH, self.BASE + twin)
+        self.assert_clean(self.audit())
+        self.edit("def test_checked():\n    check(2 + 2, 4)", "def test_checked():  # axiom-ok: rewritten in B-7\n    pass")
+        receipt = self.audit()
+        self.assertEqual(receipt["exit_code"], 0)
+        self.assertEqual(receipt["summary"]["annotated_escape_hatches"], 1)
+
+    def test_always_true_assertion_variants(self) -> None:
+        for path, lines in (
+            ("tests/test_v.py", ["    assert 1", "    assert 1, 'x'", "    self.assertTrue(True)", "    self.assertFalse(False, 'x')"]),
+            ("web/v.test.ts", ["  expect(true).toBe(true);", "  expect(true).toBeTruthy();", "  assert(true);", "  assert.ok(true, 'x');"]),
+        ):
+            receipt = V.analyze_diff_text(_diff_for_file(path, added=lines), strict=True)
+            self.assertEqual(self.rules(receipt), {"vacuous_assert": 4})
+        real = _diff_for_file("tests/test_v.py", added=["    assert 1 < x", "    assert 10", "    self.assertTrue(Truex)"])
+        self.assert_clean(V.analyze_diff_text(real, strict=True))
+
+    def test_renames_and_moves_that_still_run_stay_clean(self) -> None:
+        split = self.BASE.index("class TestMore")
+
+        def rename_file_and_test() -> None:
+            self.edit("def test_add", "def test_sum")
+            self.move("tests/test_sums.py")
+
+        def split_file() -> None:
+            (self.repo / self.PATH).unlink()
+            self.write("tests/test_one.py", self.BASE[:split])
+            self.write("tests/test_two.py", self.BASE[split:])
+
+        for name, change in {
+            "pure rename": lambda: self.move("tests/test_sums.py"),
+            "another folder": lambda: self.move("tests/unit/test_calc.py"),
+            "js rename": lambda: self.move("web/sums.spec.ts", old="web/calc.test.ts"),
+            "test renamed": lambda: self.edit("def test_add", "def test_sum"),
+            "file and test renamed": rename_file_and_test,
+            "file split": split_file,
+        }.items():
+            with self.subTest(name):
+                change()
+                self.git("add", "-A")
+                self.assert_clean(V.analyze_git_diff(self.repo, staged=True, strict=True))
+                self.git("reset", "-q", "--hard")
+
+    def test_git_prefix_settings_and_unusual_names_do_not_hide_files(self) -> None:
+        name = "tests/test_\u00e9t\u00e9 [x].py"
+        self.write(name, "def test_a():\n    assert 1 + 1 == 2\n")
+        self.git("add", "-A")
+        self.git("commit", "-qm", "add")
+        self.move("tests/a_helpers.py", old=name)
+        self.git("add", "-A")
+        for setting in ("diff.noprefix", "diff.mnemonicPrefix"):
+            with self.subTest(setting):
+                self.git("config", setting, "true")
+                receipt = V.analyze_git_diff(self.repo, staged=True, strict=True)
+                self.assert_lost(receipt, (name, "moved", "tests/a_helpers.py", 1, 1, ["test_a"]))
+                self.git("config", "--unset", setting)
+
+    def test_guard_bypass_in_a_dot_directory(self) -> None:
+        receipt = V.analyze_diff_text(_diff_for_file(".husky/check", added=["git push --no-verify"]), strict=True)
+        self.assertEqual(self.rules(receipt), {"git_no_verify": 1})
+        self.assertEqual(receipt["findings"][0]["file"], ".husky/check")
 
 
 if __name__ == "__main__":

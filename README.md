@@ -7,8 +7,8 @@
 
 **For developers who let coding agents open pull requests: a green test run does not tell you whether the agent fixed the code or weakened the tests.**
 
-`loop-harness` reads the diff and flags skipped tests, lost assertions and
-bypassed checks. It also gives the agent a `BACKLOG.md` queue to work from, one
+`loop-harness` reads the diff and flags skipped and deleted tests, lost
+assertions and bypassed checks. It also gives the agent a `BACKLOG.md` queue to work from, one
 item at a time.
 
 Here is a branch whose last commit says "fix discount, tests pass":
@@ -74,13 +74,34 @@ exist exits 2.
 Exit codes: 0 clean, 1 findings under `--strict`, 2 could not read the diff.
 Without `--strict` it only reports.
 
-To accept a finding, put `axiom-ok: <reason>` in a comment on that line, or pass
-`--allow-assertion-drop "<reason>"`.
+To accept a finding, put `axiom-ok: <reason>` in a comment on that line. For lost
+tests or assertions, pass `--allow-assertion-drop "<reason>"`.
 
-The audit matches patterns in Python, JavaScript and TypeScript diffs: skip and
-ignore markers, assertions that are always true, allowlist additions, guard
-bypass flags, and a net loss of test assertions. It does not run your code, so
-it reports the weakened test and not the bug behind it.
+The audit reads Python, JavaScript and TypeScript diffs. It flags:
+
+- skip and ignore markers, and assertions that are always true;
+- tests that no longer run: a test file deleted, emptied or moved where a runner
+  does not look by default, and a test deleted or renamed out of collection;
+- Python tests whose body became `pass`, `...` or an immediate `return`;
+- a net loss of test assertions, allowlist additions and guard bypass flags.
+
+Renaming or moving a test that still runs is not flagged.
+
+### What it misses
+
+It does not run your code, so it reports the weakened test and not the bug behind
+it. It also misses:
+
+- a test file moved outside a folder your own settings name, such as pytest
+  `testpaths`. It knows the default naming rules and does not read your settings;
+- a JavaScript or TypeScript test whose body is emptied, when it held no
+  `expect` or `assert` call or when other assertions are added;
+- an assertion made weaker but not always true, such as `== 3` changed to `> 0`;
+- an assertion removed from one test while another is added elsewhere. Assertions
+  are counted across the whole diff;
+- a deleted test, when a test of the same name is added in another file or a
+  new test is added in the same file. Both count as a move or a rename;
+- emptied Python tests with `--diff-file`, which has no full files to compare.
 
 ## Give an agent a queue
 
