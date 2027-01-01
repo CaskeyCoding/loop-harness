@@ -5,16 +5,27 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "loop-harness"
 dynamic = ["version"]
-description = "Stdlib-only verification scripts and agent-loop backlog harness"
+description = "Catch weakened tests in coding-agent diffs, and run agents from a BACKLOG.md queue. Python standard library only."
 readme = "README.md"
 license = { file = "LICENSE" }
 authors = [{ name = "Eric Caskey" }]
 requires-python = ">=3.11"
 dependencies = []
+keywords = [
+    "ai-agents",
+    "coding-agents",
+    "claude-code",
+    "code-review",
+    "test-quality",
+    "guardrails",
+    "backlog",
+    "agent-orchestration",
+]
 
 [project.urls]
-Homepage = "https://github.com/CaskeyCoding/loop-harness"
+Homepage = "https://caskeycoding.com/guides/loop-harness"
 Repository = "https://github.com/CaskeyCoding/loop-harness"
+Changelog = "https://github.com/CaskeyCoding/loop-harness/blob/master/CHANGELOG.md"
 
 [project.scripts]
 loop-harness = "loop_harness.cli:main"
