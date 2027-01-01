@@ -651,11 +651,13 @@ class LostTestsTests(unittest.TestCase):
             ("450 identical terms on both sides", "assert " + "+".join(["a"] * 450) + " == " + "+".join(["a"] * 450), True),
             ("deep but short", "assert 1 or " + "-" * 1900 + "1", False),
             ("long literal", "assert '" + "x" * 2000 + "'", False),
+            ("19 lines", "assert (\n" + "'x'\n" * 17 + ")", True),
+            ("21 lines", "assert (\n" + "'x'\n" * 19 + ")", False),
             ("long message", "assert True, '" + "x" * 5000 + "'", True),
             ("long message, compared literals", "assert 1 == 1, '" + "x" * 5000 + "'", True),
         ):
             with self.subTest(name):
-                receipt = V.analyze_diff_text(_diff_for_file("tests/test_v.py", added=["    " + line]), strict=True)
+                receipt = V.analyze_diff_text(_diff_for_file("tests/test_v.py", added=("    " + line).split("\n")), strict=True)
                 self.assertEqual(receipt["summary"]["by_rule"], {"vacuous_assert": 1} if flagged else {})
         with self.subTest("through git"):
             self.write("tests/test_deep.py", "def test_d():\n    check(1)\n")
@@ -856,6 +858,10 @@ class LostTestsTests(unittest.TestCase):
         self.write("spec/a_spec.rb", "it 'x' do\nend\n")
         self.write("web/wrapped.test.ts", "it(\n  'long name',\n  () => check(1),\n);\n")
         self.write("tests/test_near.py", "def test_n():\n    assert f() == pytest.approx(3, abs=1)\n")
+        self.write("tests/test_abc.py", (
+            "from abc import ABC\n\n\nclass Base(ABC):\n    x = 1\n\n\n"
+            "class TestApi(Base):\n    def test_one(self):\n        check(1)\n"
+        ))
         self.write("web/each.test.ts", "it.each([[f(1), 2]])('each %s', (a) => {\n  check(a);\n});\n")
         self.write("tests/test_wrap.py", "def test_w():\n    assert (\n        value\n        == 3\n    )\n")
         self.git("add", "-A")
@@ -892,6 +898,8 @@ class LostTestsTests(unittest.TestCase):
             "js body emptied": lambda: self.edit("  check(4);\n", "", "web/calc.test.ts"),
             "js each with nested parentheses": lambda: (self.repo / "web/each.test.ts").unlink(),
             "renamed and emptied": lambda: self.edit(checked, "def test_checked_again():\n    pass\n"),
+            "base from another file through a class in this one": lambda: self.edit(
+                "class TestApi(Base)", "class Api(Base)", "tests/test_abc.py"),
             "js wrapped name": lambda: (self.repo / "web/wrapped.test.ts").unlink(),
             "go": lambda: (self.repo / "go/a_test.go").unlink(),
             "ruby": lambda: (self.repo / "spec/a_spec.rb").unlink(),
@@ -913,7 +921,7 @@ class LostTestsTests(unittest.TestCase):
                 self.assertEqual(changed, 1, "the case changed nothing")
                 self.assert_clean(self.staged())
         for path, line in (
-            ("tests/test_s.py", "self.assertIn(1, [1])"), ("tests/test_s.py", "assert bool(1)"),
+            ("tests/test_s.py", "self.assertIsNotNone((x, 'm'))"), ("tests/test_s.py", "self.assertIn(1, [1])"), ("tests/test_s.py", "assert bool(1)"),
             ("web/s.test.ts", "expect(1).toBe(1);"), ("web/s.test.ts", "it.todo('x');"),
             ("web/s.test.ts", "test.skipIf(true)('x', () => {"),
         ):
@@ -959,6 +967,7 @@ class LostTestsTests(unittest.TestCase):
         self.git("add", "-A")
         self.git("commit", "-qm", "mixin")
         for name, change in {
+            "deleted with the code it covered": lambda: (self.write("calc.py", "x = 1\n"), self.edit(checked + "\n\n", "")),
             "assertions moved into a helper": lambda: self.edit(add, "def test_add():\n    check(1 + 2, 3)\n    check(0 + 0, 0)\n"),
             "two assertions merged": lambda: self.edit(add, "def test_add():\n    assert (1 + 2, 0 + 0) == (3, 0)\n"),
             "two tests merged": lambda: self.edit(add + "\n\n" + checked, add + "    check(2 + 2, 4)\n"),

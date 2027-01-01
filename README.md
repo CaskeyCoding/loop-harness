@@ -95,8 +95,8 @@ three lists has a test.
 - a test deleted, renamed without its `test` prefix, or moved to a file that is
   not collected;
 - a Python class that loses its `Test` prefix or its `TestCase` base, if every
-  base class it keeps is defined in the same file. A mixin used by a collected
-  class in the same file still counts as running.
+  base class it keeps, and every base of those, is defined in the same file. A
+  mixin used by a collected class in the same file still counts as running.
 
 **Python tests that no longer check.** The body becomes `pass`, `...` or only a
 docstring, or a top-level `return` comes before the first assertion.
@@ -117,8 +117,9 @@ docstring, or a top-level `return` comes before the first assertion.
 - literals compared, such as `2 == 2`, `1 > -1`, `1 in (1, 2)` or
   `1 is not None`, or two identical sides with no call, such as `x == x`;
 - `x or True`, and a non-empty tuple, such as `assert (x, "message")`;
-- the same inside `assertTrue`, `assertFalse`, `assertEqual`, `assertIs`,
-  `assertIsNone` and `assertIsNotNone`;
+- in unittest: `assertTrue` with any of these, `assertFalse` with a value that is
+  always false, `assertEqual` and `assertIs` with two equal literals or two
+  identical sides, and `assertIsNone(None)` or `assertIsNotNone` with a literal;
 - JavaScript: `expect(true).toBe(true)`, `toEqual`, `toStrictEqual` or
   `toBeTruthy()`, and `assert(true)` or `assert.ok(true)`.
 
@@ -158,7 +159,7 @@ it. These known cases pass as clean:
   pytest settings, a file moved outside `testpaths`, `__test__ = False`,
   `del test_x`, `test_x = None`, a test class given an `__init__`, and a test class
   that loses its `Test` prefix or `TestCase` base but has a base class from
-  another file.
+  another file, directly or through another class, such as `ABC`.
 - **JavaScript and TypeScript:** `it.only`, an early `return`, an emptied body
   that held no `expect` or `assert`, and a deleted test whose name is not on the
   same line as `it(` or that uses `.each` with nested parentheses.
@@ -168,10 +169,10 @@ it. These known cases pass as clean:
 - **Renamed and emptied:** a Python test that gets a new name and an empty body in
   the same change, if it held no counted assertion.
 - **Forms not listed above,** such as `skip()` after `from pytest import skip`,
-  `it.todo`, `test.skipIf`, `assertIn(1, [1])`, `assert bool(1)` and
-  `expect(1).toBe(1)`.
-- **Very large assertions.** Above 2,000 characters, or nested too deep to parse,
-  only `assert True`, `assert not False` and a few comparisons such as `1 == 1`
+  `it.todo`, `test.skipIf`, `assertIn(1, [1])`, `assertIsNotNone((x, "message"))`,
+  `assert bool(1)` and `expect(1).toBe(1)`.
+- **Very large assertions.** Above 2,000 characters or 20 lines, or nested too deep
+  to parse, only `assert True`, `assert not False` and a few comparisons such as `1 == 1`
   are recognized.
 - **Python files that cannot be compared:** with `--diff-file`, which has no full
   files, or when your Python version cannot parse the file. An emptied body with
@@ -183,6 +184,7 @@ it. These known cases pass as clean:
 
 These refactors can be correct and are still flagged:
 
+- a test deleted together with the code it covered;
 - assertions moved into a helper, or two assertions merged into one;
 - tests merged into one, by hand or with `parametrize`;
 - a file renamed while its tests are also renamed and rewritten;
