@@ -12,6 +12,7 @@ semver.
 - CI runs the unit tests on Python 3.11 and 3.14 for every pull request and push to `master`.
 - README opens with the problem, a captured run, one install command and one first run. Claims that could not be checked were removed, and the README states that `ci-slice` can miss a test whose import is built at run time.
 - `SKILL.md` and `ci_slice.py` no longer call the slice sound. Slicing behavior is unchanged.
+- `cache-axioms` CA-4 no longer recognizes one project-specific recall heading and its two block kinds. Use `# Live Recall`, `# Recall Digest`, `live_recall` or `recall_digest` instead.
 - CI actions are pinned to full commit SHAs.
 - Package description, keywords and links match the README.
 

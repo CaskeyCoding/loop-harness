@@ -56,8 +56,6 @@ DYNAMIC_KINDS: frozenset[str] = frozenset({
     "additional_context",
     "recall_digest",
     "live_recall",
-    "second_mind",
-    "second_mind_recall",
     "turn_context",
     "dynamic",
     "dynamic_tail",
@@ -135,7 +133,7 @@ _TEXT_STATIC_MARKER_RE = re.compile(
 _TEXT_DYNAMIC_MARKER_RE = re.compile(
     r"(?:<additionalContext>|<additional_context>|<recall_digest>|<live_recall>|<dynamic_context>"
     r"|\badditionalContext\s*:"
-    r"|^#{1,3}\s+(?:Second Mind recall|Live Recall|Recall Digest|Turn Context|Dynamic Context)\b)",
+    r"|^#{1,3}\s+(?:Live Recall|Recall Digest|Turn Context|Dynamic Context)\b)",
     re.IGNORECASE | re.MULTILINE,
 )
 
@@ -1065,7 +1063,7 @@ def _build_benchmark_scenarios() -> list[dict[str, Any]]:
             "bundle": {
                 "blocks": [
                     {"id": "sys", "kind": "system_rules", "content": "Rules."},
-                    {"id": "sm", "kind": "recall_digest", "content": "Second Mind digest."},
+                    {"id": "sm", "kind": "recall_digest", "content": "Recall digest."},
                     {"id": "cut", "kind": "cache_breakpoint", "content": ""},
                     {"id": "turn", "kind": "user_turn", "content": "Hello."},
                 ]
@@ -1093,7 +1091,7 @@ def _build_benchmark_scenarios() -> list[dict[str, Any]]:
             "bundle": {
                 "text": (
                     "# System Rules\nBe precise.\n"
-                    "# Second Mind recall\nOpen loop: check PR.\n"
+                    "# Live Recall\nOpen loop: check PR.\n"
                     "## Tool Schemas\nlist_files, read_file\n"
                 )
             },
@@ -1133,7 +1131,7 @@ def _build_benchmark_scenarios() -> list[dict[str, Any]]:
                     "# System Rules\nBe precise.\n"
                     "## Tool Schemas\nlist_files, read_file\n"
                     "<!-- DYNAMIC_TAIL -->\n"
-                    "# Second Mind recall\nOpen loop: check PR.\n"
+                    "# Live Recall\nOpen loop: check PR.\n"
                     "additionalContext: user is in repo X\n"
                 )
             },
