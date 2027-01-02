@@ -35,6 +35,7 @@ class LoopHarnessCliTests(unittest.TestCase):
             self.assertIn(cmd, out)
 
     def test_version_flag_prints_package_version(self) -> None:
+        self.assertEqual(__version__, "1.4.3")
         buf = io.StringIO()
         with redirect_stdout(buf):
             rc = main(["--version"])

@@ -1,0 +1,8 @@
+include LICENSE README.md pyproject.toml
+recursive-include loop_harness *.py
+recursive-include scripts *.py
+prune tests
+prune .github
+prune drain
+prune templates
+global-exclude *.pyc *.pyo *.pyd __pycache__ .DS_Store .env .env.*
