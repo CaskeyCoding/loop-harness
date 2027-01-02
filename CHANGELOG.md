@@ -5,6 +5,11 @@ since 2026-10-10; releases after that do not change it. Generated `BACKLOG.md`
 files pin the schema version, not the repository release. Schema changes follow
 semver.
 
+## 1.4.3, 2027-01-02
+
+- Release workflow `.github/workflows/publish-pypi.yml` builds the source distribution and wheel on Python 3.12, checks that the Git tag matches `loop_harness.__version__`, runs the test suite, verifies built archives against forbidden file leaks, and publishes to PyPI through OIDC Trusted Publishing.
+- `MANIFEST.in` keeps `tests/` and `.github/` out of the source distribution while retaining `LICENSE`, `README.md`, `pyproject.toml`, `loop_harness/` and `scripts/`.
+
 ## 1.4.2, 2027-01-01
 
 `verdict-axioms --strict` reported clean when a whole test file was deleted. This release fixes that and related cases. A branch that passed 1.4.1 can fail 1.4.2. The audit is a heuristic: the README lists what is flagged, what is still missed and the known false alarms.

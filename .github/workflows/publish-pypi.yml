@@ -1,0 +1,131 @@
+name: Publish loop-harness to PyPI
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build and verify distributions
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Require a tag that matches the package version
+        run: |
+          version=$(python -c "import sys; sys.path.insert(0, '.'); import loop_harness; print(loop_harness.__version__)")
+          test "$GITHUB_REF" = "refs/tags/v$version"
+
+      - name: Run test suite
+        run: |
+          python -m pip install --upgrade pytest
+          python -m pytest
+
+      - name: Build sdist and wheel
+        run: |
+          python -m pip install --upgrade build
+          python -m build --outdir dist
+
+      - name: Verify built distributions
+        run: |
+          python - <<'PY'
+          import pathlib
+          import tarfile
+          import zipfile
+
+          wheels = list(pathlib.Path("dist").glob("loop_harness-*.whl"))
+          assert len(wheels) == 1, f"expected one loop_harness wheel, found {wheels}"
+          with zipfile.ZipFile(wheels[0]) as zf:
+              names = set(zf.namelist())
+
+          assert "loop_harness/cli.py" in names, "missing loop_harness/cli.py in wheel"
+          bundled_scripts = sorted(
+              n for n in names if n.startswith("loop_harness/_scripts/") and n.endswith(".py")
+          )
+          assert bundled_scripts, "missing loop_harness/_scripts/*.py in wheel"
+
+          forbidden_top = {"tests", ".github"}
+
+          def is_leaked(entry: str) -> bool:
+              parts = pathlib.PurePosixPath(entry).parts
+              if not parts:
+                  return False
+              if parts[0] in forbidden_top:
+                  return True
+              return any(p == ".env" or p.startswith(".env.") for p in parts)
+
+          leaked_wheel = sorted(n for n in names if is_leaked(n))
+          assert not leaked_wheel, f"wheel leaked forbidden files: {leaked_wheel}"
+
+          sdists = list(pathlib.Path("dist").glob("loop_harness-*.tar.gz"))
+          assert len(sdists) == 1, f"expected one loop_harness sdist, found {sdists}"
+          with tarfile.open(sdists[0], "r:gz") as tf:
+              raw_sdist_names = [m.name for m in tf.getmembers()]
+          sdist_rel = set()
+          for raw in raw_sdist_names:
+              parts = pathlib.PurePosixPath(raw).parts
+              if len(parts) > 1:
+                  sdist_rel.add("/".join(parts[1:]))
+
+          required_sdist = {
+              "LICENSE",
+              "README.md",
+              "pyproject.toml",
+              "loop_harness/__init__.py",
+              "loop_harness/cli.py",
+          }
+          missing_sdist = sorted(required_sdist - sdist_rel)
+          assert not missing_sdist, f"missing required sdist entries: {missing_sdist}"
+          sdist_scripts = sorted(
+              n for n in sdist_rel if n.startswith("scripts/") and n.endswith(".py")
+          )
+          assert sdist_scripts, "missing scripts/*.py in sdist"
+
+          leaked_sdist = sorted(n for n in sdist_rel if is_leaked(n))
+          assert not leaked_sdist, f"sdist leaked forbidden files: {leaked_sdist}"
+          print(
+              f"Verified {wheels[0].name} ({len(names)} entries, {len(bundled_scripts)} bundled scripts) "
+              f"and {sdists[0].name} ({len(sdist_rel)} entries), 0 leaks"
+          )
+          PY
+
+      - name: Upload distribution artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: pypi-dist
+          path: dist/
+          if-no-files-found: error
+
+  publish:
+    name: Publish to PyPI via Trusted Publishing
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/p/loop-harness
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - name: Download distribution artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: pypi-dist
+          path: dist/
+
+      - name: Publish package distributions to PyPI
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
