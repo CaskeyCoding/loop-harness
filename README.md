@@ -47,15 +47,16 @@ constructed example, not a detection rate.
 
 ## Install
 
-Needs Python 3.11 or later, git and [uv](https://docs.astral.sh/uv/). There are
-no runtime dependencies.
+Needs Python 3.11 or later and git. There are no runtime dependencies.
+
+With [uv](https://docs.astral.sh/uv/):
 
 ```sh
-uv tool install git+https://github.com/CaskeyCoding/loop-harness
+uv tool install loop-harness
 ```
 
-Without uv, run `pip install git+https://github.com/CaskeyCoding/loop-harness`
-in a virtual environment.
+To run once without installing, use `uvx loop-harness verdict-axioms --strict`.
+Without uv, run `python -m pip install loop-harness` in a virtual environment.
 
 ## First run
 
